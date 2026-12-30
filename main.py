@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 
 APP_DIR = Path(__file__).resolve().parent
 SETTINGS_FILE = APP_DIR / "settings.json"
-APP_VERSION = "V1.6.1"
+APP_VERSION = "V1.7.0"
 CHAT_HOST_EXECUTABLE = APP_DIR / "webview2_host" / "bin" / "Release" / "KimChatHost.exe"
 LEGACY_STARTUP_SHORTCUT = "Kim Control Centre V1.3.0.lnk"
 DEFAULT_SETTINGS = {
@@ -926,7 +926,9 @@ class MusicStudio:
 
     def outputs(self):
         try:
-            os.startfile(str(ACE_ROOT / "gradio_outputs"))
+            library = ACE_ROOT.parent / "Kim-Music-Library"
+            library.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(library))
         except OSError as error:
             messagebox.showerror("Music folder", str(error))
 
