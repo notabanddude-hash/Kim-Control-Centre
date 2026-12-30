@@ -5,5 +5,11 @@
   "open_webui_directory": "E:\\AI stuff\\OpenWebUI",
   "ollama_api": "http://127.0.0.1:11434",
   "kim_chat_url": "http://127.0.0.1:8080",
-  "start_kim_cmd": "E:\\AI stuff\\Start-Kim.cmd"
+  "start_kim_cmd": "E:/AI stuff/Start-Kim.cmd",
+  "vscode_exe_path": "C:\\Users\\shot8\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe",
+  "ace_step_path": "",
+  "not_a_band_radio_path": "",
+  "project_directory": "E:\\AI stuff\\Projects\\Kim-Control-Centre",
+  "profile_picture": "C:/Users/shot8/Downloads/81d44d4a-4c53-4b62-84b4-c7f41c4d9d65.png",
+  "refresh_interval": 5
 }

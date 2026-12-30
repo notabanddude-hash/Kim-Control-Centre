@@ -1,13 +1,13 @@
 # Kim Control Centre
 
-Version 1.0 is a local Windows dashboard for launching Kim and viewing the
-status of Ollama, Open WebUI, GPU temperature and memory, and system RAM.
+Version 1.1.1 is a local Windows dashboard for launching Kim and monitoring
+services and system performance.
 
 ## Requirements
 
 - Windows 10 or later
-- Python 3.12 (with Tkinter, included in the standard Windows installer)
-- NVIDIA drivers and `nvidia-smi` for GPU monitoring
+- Python 3.13 (preferred) or Python 3.12, with Tkinter
+- NVIDIA drivers and `nvidia-smi` for GPU utilisation, temperature, and memory
 - Ollama and Open WebUI running locally for their live status to show as online
 
 No additional Python packages are required.
@@ -15,22 +15,33 @@ No additional Python packages are required.
 ## Start the application
 
 Double-click `Start-Control-Centre.cmd`, or run this in Command Prompt from
-the project folder:
+the project folder. The launcher prefers Python 3.13 and falls back to 3.12:
 
 ```cmd
-py -3.12 main.py
+py -3.13 main.py
 ```
 
-The window opens at 1200 x 750 and can be resized. Status checks run in the
-background and refresh automatically; use **Refresh Information** to request
-an immediate update.
+The resizable window opens at 1200 x 750. The dashboard shows CPU and GPU
+utilisation, GPU temperature and memory, system RAM, Windows uptime, Ollama
+and Open WebUI status, plus a scrolling graph of the last 60 performance
+samples. Monitoring runs in the background every five seconds by default;
+change the interval in **Settings** or use **Refresh System Information**.
 
-## Configure Start Kim
+## Settings and launchers
 
-Select **Settings** in the sidebar, browse to your `Start-Kim.cmd` file, then
-save. The default path is `E:\AI stuff\Start-Kim.cmd`. This file is only started
-when you click **Start Kim**.
+Use **Settings** to choose the `Start-Kim.cmd` path, launch files for
+ACE-Step and Not A Band Radio, a project directory, an optional PNG profile
+picture, a VS Code `Code.exe` path, and the refresh interval. VS Code is
+detected automatically when possible; use its Browse button if detection
+fails. ACE-Step and Not A Band Radio launch
+buttons remain disabled until a launch file is configured. Supported launch
+files are `.exe`, `.cmd`, `.bat`, `.py`, and `.lnk`.
 
-Default service addresses are `http://127.0.0.1:11434` for Ollama and
-`http://127.0.0.1:8080` for Kim Chat. Server status checks are restricted to
-these local addresses.
+The default Start Kim path is `E:\AI stuff\Start-Kim.cmd`. It is only run when
+you click **Start Kim**. Profile pictures and settings are stored locally in
+`settings.json`; do not put passwords or API tokens there.
+
+Ollama and Kim Chat use `http://127.0.0.1:11434` and
+`http://127.0.0.1:8080`. Status checks only accept HTTP loopback addresses on
+this computer. **Open GitHub Repository** intentionally opens this project's
+GitHub page in your browser.
