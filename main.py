@@ -30,6 +30,9 @@ from urllib.parse import urlsplit
 
 APP_DIR = Path(__file__).resolve().parent
 SETTINGS_FILE = APP_DIR / "settings.json"
+APP_VERSION = "V1.4.2"
+CHAT_HOST_EXECUTABLE = APP_DIR / "webview2_host" / "bin" / "Release" / "KimChatHost.exe"
+LEGACY_STARTUP_SHORTCUT = "Kim Control Centre V1.3.0.lnk"
 DEFAULT_SETTINGS = {
     "ai_directory": r"E:\AI stuff",
     "projects_directory": r"E:\AI stuff\Projects",
@@ -336,6 +339,13 @@ def _require_local_url(url: str) -> None:
         raise ValueError("Only HTTP addresses on this computer are allowed.")
 
 
+def chat_browser_profile_directory() -> Path:
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if not local_app_data:
+        raise OSError("Windows did not provide the current user's local AppData directory.")
+    return Path(local_app_data) / "KimControlCentre" / "WebView2"
+
+
 def redact_log_line(line: str) -> str:
     line = re.sub(r"(?i)\bBearer\s+\S+", "Bearer [REDACTED]", line)
     line = re.sub(
@@ -460,15 +470,12 @@ def startup_shortcut_path() -> Path:
     app_data = os.environ.get("APPDATA")
     if not app_data:
         raise OSError("Windows did not provide the current user's AppData directory.")
-    return (
-        Path(app_data)
-        / "Microsoft"
-        / "Windows"
-        / "Start Menu"
-        / "Programs"
-        / "Startup"
-        / "Kim Control Centre V1.3.0.lnk"
+    startup_directory = (
+        Path(app_data) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
     )
+    current_shortcut = startup_directory / f"Kim Control Centre {APP_VERSION}.lnk"
+    legacy_shortcut = startup_directory / LEGACY_STARTUP_SHORTCUT
+    return legacy_shortcut if legacy_shortcut.exists() else current_shortcut
 
 
 def read_startup_shortcut(path: Path) -> tuple[str, str] | None:
@@ -852,10 +859,13 @@ class ControlCentre(tk.Tk):
         self.operation_queue: queue.Queue[dict[str, object]] = queue.Queue()
         self.tray_queue: queue.Queue[dict[str, str]] = queue.Queue()
         self.resource_queue: queue.Queue[dict[str, object]] = queue.Queue()
+        self.chat_queue: queue.Queue[dict[str, object]] = queue.Queue()
         self.refresh_lock = threading.Lock()
         self.resource_lock = threading.Lock()
         self.process_lock = threading.Lock()
+        self.chat_host_lock = threading.Lock()
         self.managed_processes: dict[str, subprocess.Popen[str]] = {}
+        self.chat_host_process: subprocess.Popen[str] | None = None
         self.log_warning_services: set[str] = set()
         self.operation_active = False
         self.service_states = {"ollama": "Offline", "webui": "Offline"}
@@ -869,7 +879,31 @@ class ControlCentre(tk.Tk):
         self.service_indicators: dict[str, tk.Canvas] = {}
         self.setting_vars: dict[str, tk.StringVar] = {}
         self.page: ttk.Frame | None = None
+        self._chat_page: ttk.Frame | None = None
         self.current_page = "dashboard"
+        self.sidebar: ttk.Frame | None = None
+        self.main_area: ttk.Frame | None = None
+        self.header: ttk.Frame | None = None
+        self.scroll_host: ttk.Frame | None = None
+        self.chat_browser_frame: ttk.Frame | None = None
+        self.chat_notice: ttk.Frame | None = None
+        self.chat_notice_label: ttk.Label | None = None
+        self.chat_start_button: ttk.Button | None = None
+        self.chat_status_label: ttk.Label | None = None
+        self.chat_status_indicator: tk.Canvas | None = None
+        self.chat_expand_button: ttk.Button | None = None
+        self.chat_host_state = "stopped"
+        self.chat_connection_status = "Checking"
+        self.chat_host_error = ""
+        self.chat_host_hwnd = 0
+        self.chat_host_visible = False
+        self.chat_host_start_blocked = False
+        self.chat_restart_pending = False
+        self.chat_resize_after_id: str | None = None
+        self.chat_expanded = False
+        self.chat_restore_state = "normal"
+        self.chat_restore_geometry = ""
+        self.tray_hidden = False
         self.profile_photo: tk.PhotoImage | None = None
         self.model_widgets: tuple[ttk.Label, ttk.Label] | None = None
         self.log_text: tk.Text | None = None
@@ -897,7 +931,7 @@ class ControlCentre(tk.Tk):
         self.accent_colour = str(self.settings["accent_colour"])
         self.accent_color = ACCENT_COLOURS[self.accent_colour]
 
-        self.title("Kim Control Centre V1.3.0")
+        self.title(f"Kim Control Centre {APP_VERSION}")
         self.geometry("1200x750")
         self.minsize(780, 520)
         self.configure(background=BG)
@@ -917,6 +951,7 @@ class ControlCentre(tk.Tk):
         self._poll_operation_queue()
         self._poll_tray_queue()
         self._poll_resource_queue()
+        self._poll_chat_queue()
         self._animate_status()
         self.refresh_status()
         self._schedule_status_refresh()
@@ -987,62 +1022,64 @@ class ControlCentre(tk.Tk):
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
-        sidebar = ttk.Frame(self, style="Sidebar.TFrame", padding=(18, 21))
-        sidebar.grid(row=0, column=0, sticky="ns")
-        sidebar.configure(width=215)
-        sidebar.grid_propagate(False)
+        self.sidebar = ttk.Frame(self, style="Sidebar.TFrame", padding=(18, 21))
+        self.sidebar.grid(row=0, column=0, sticky="ns")
+        self.sidebar.configure(width=215)
+        self.sidebar.grid_propagate(False)
         self.logo_label = ttk.Label(
-            sidebar, text="KIM", background=SIDEBAR, foreground=self.accent_color,
+            self.sidebar, text="KIM", background=SIDEBAR, foreground=self.accent_color,
             font=("Segoe UI Semibold", 23),
         )
         self.logo_label.pack(anchor="w", pady=(0, 2))
-        ttk.Label(sidebar, text="CONTROL CENTRE  •  V1.3.0", background=SIDEBAR, foreground=MUTED,
+        ttk.Label(self.sidebar, text=f"CONTROL CENTRE  •  {APP_VERSION}", background=SIDEBAR, foreground=MUTED,
                   font=("Segoe UI Semibold", 8)).pack(anchor="w", pady=(0, 15))
 
         self.profile_canvas = tk.Canvas(
-            sidebar, width=100, height=100, background=SIDEBAR, highlightthickness=0
+            self.sidebar, width=100, height=100, background=SIDEBAR, highlightthickness=0
         )
         self.profile_canvas.pack(anchor="center", pady=(0, 5))
         self.profile_hint = ttk.Label(
-            sidebar, text="Choose a PNG in Settings", background=SIDEBAR, foreground=MUTED,
+            self.sidebar, text="Choose a PNG in Settings", background=SIDEBAR, foreground=MUTED,
             font=("Segoe UI", 8),
         )
         self.profile_hint.pack(anchor="center", pady=(0, 17))
 
-        ttk.Button(sidebar, text="⌂   Dashboard", style="Nav.TButton",
+        ttk.Button(self.sidebar, text="⌂   Dashboard", style="Nav.TButton",
                    command=self.show_dashboard).pack(fill="x", pady=3)
-        ttk.Button(sidebar, text="▤   Logs", style="Nav.TButton",
+        ttk.Button(self.sidebar, text="▣   Chat", style="Nav.TButton",
+                   command=self.show_chat).pack(fill="x", pady=3)
+        ttk.Button(self.sidebar, text="▤   Logs", style="Nav.TButton",
                    command=self.show_logs).pack(fill="x", pady=3)
-        ttk.Button(sidebar, text="▣   Resources", style="Nav.TButton",
+        ttk.Button(self.sidebar, text="▣   Resources", style="Nav.TButton",
                    command=self.show_resources).pack(fill="x", pady=3)
-        ttk.Button(sidebar, text="⚙   Settings", style="Nav.TButton",
+        ttk.Button(self.sidebar, text="⚙   Settings", style="Nav.TButton",
                    command=self.show_settings).pack(fill="x", pady=3)
-        ttk.Button(sidebar, text="Exit", style="Nav.TButton",
+        ttk.Button(self.sidebar, text="Exit", style="Nav.TButton",
                    command=self.destroy).pack(side="bottom", fill="x", pady=(4, 14))
-        ttk.Label(sidebar, text="LOCAL AI WORKSPACE", background=SIDEBAR, foreground=MUTED,
+        ttk.Label(self.sidebar, text="LOCAL AI WORKSPACE", background=SIDEBAR, foreground=MUTED,
                   font=("Segoe UI", 8)).pack(side="bottom", anchor="w", pady=(0, 8))
 
-        main = ttk.Frame(self, padding=(25, 19, 25, 18))
-        main.grid(row=0, column=1, sticky="nsew")
-        main.grid_columnconfigure(0, weight=1)
-        main.grid_rowconfigure(1, weight=1)
+        self.main_area = ttk.Frame(self, padding=(25, 19, 25, 18))
+        self.main_area.grid(row=0, column=1, sticky="nsew")
+        self.main_area.grid_columnconfigure(0, weight=1)
+        self.main_area.grid_rowconfigure(1, weight=1)
 
-        header = ttk.Frame(main)
-        header.grid(row=0, column=0, sticky="ew", pady=(0, 14))
-        header.grid_columnconfigure(0, weight=1)
-        ttk.Label(header, text="Kim Control Centre V1.3.0", style="Header.TLabel").grid(
+        self.header = ttk.Frame(self.main_area)
+        self.header.grid(row=0, column=0, sticky="ew", pady=(0, 14))
+        self.header.grid_columnconfigure(0, weight=1)
+        ttk.Label(self.header, text=f"Kim Control Centre {APP_VERSION}", style="Header.TLabel").grid(
             row=0, column=0, sticky="w"
         )
-        self.clock_label = ttk.Label(header, text="", style="Muted.TLabel")
+        self.clock_label = ttk.Label(self.header, text="", style="Muted.TLabel")
         self.clock_label.grid(row=0, column=1, sticky="e")
-        scroll_host = ttk.Frame(main)
-        scroll_host.grid(row=1, column=0, sticky="nsew")
-        scroll_host.grid_rowconfigure(0, weight=1)
-        scroll_host.grid_columnconfigure(0, weight=1)
-        self.page_canvas = tk.Canvas(scroll_host, background=BG, highlightthickness=0)
+        self.scroll_host = ttk.Frame(self.main_area)
+        self.scroll_host.grid(row=1, column=0, sticky="nsew")
+        self.scroll_host.grid_rowconfigure(0, weight=1)
+        self.scroll_host.grid_columnconfigure(0, weight=1)
+        self.page_canvas = tk.Canvas(self.scroll_host, background=BG, highlightthickness=0)
         self.page_canvas.grid(row=0, column=0, sticky="nsew")
         page_scrollbar = ttk.Scrollbar(
-            scroll_host, orient="vertical", command=self.page_canvas.yview
+            self.scroll_host, orient="vertical", command=self.page_canvas.yview
         )
         page_scrollbar.grid(row=0, column=1, sticky="ns")
         self.page_canvas.configure(yscrollcommand=page_scrollbar.set)
@@ -1057,27 +1094,50 @@ class ControlCentre(tk.Tk):
             ),
         )
         self.page_canvas.bind(
-            "<Configure>",
-            lambda event: self.page_canvas.itemconfigure(
-                self.page_canvas_window, width=event.width
-            ),
+            "<Configure>", self._resize_page_canvas,
         )
         self.content.grid_columnconfigure(0, weight=1)
         self.content.grid_rowconfigure(0, weight=1)
 
     def _clear_page(self, name: str) -> ttk.Frame:
+        if self.current_page == "chat" and name != "chat":
+            self._set_chat_expanded(False)
+            self._set_chat_host_visible(False)
+            if self.chat_resize_after_id is not None:
+                self.after_cancel(self.chat_resize_after_id)
+                self.chat_resize_after_id = None
         if self.current_page == "resources" and name != "resources":
             if self.resource_refresh_after_id is not None:
                 self.after_cancel(self.resource_refresh_after_id)
                 self.resource_refresh_after_id = None
         if self.page is not None:
-            self.page.destroy()
+            if self.page is self._chat_page:
+                self.page.grid_remove()
+            else:
+                self.page.destroy()
         self.current_page = name
         self.page_canvas.yview_moveto(0)
+        self.page_canvas.itemconfigure(
+            self.page_canvas_window,
+            height=self.page_canvas.winfo_height() if name == "chat" else 0,
+        )
+        if name == "chat" and self._chat_page is not None:
+            self.page = self._chat_page
+            self.page.grid()
+            return self.page
         self.page = ttk.Frame(self.content)
+        if name == "chat":
+            self._chat_page = self.page
         self.page.grid(row=0, column=0, sticky="nsew")
         self.page.grid_columnconfigure(0, weight=1)
         return self.page
+
+    def _resize_page_canvas(self, event: tk.Event) -> None:
+        self.page_canvas.itemconfigure(self.page_canvas_window, width=event.width)
+        if self.current_page == "chat":
+            self.page_canvas.itemconfigure(
+                self.page_canvas_window, height=max(1, event.height)
+            )
 
     def show_dashboard(self) -> None:
         page = self._clear_page("dashboard")
@@ -1230,6 +1290,487 @@ class ControlCentre(tk.Tk):
 
         self._render_dashboard()
         self.after_idle(self._draw_graph)
+
+    def show_chat(self) -> None:
+        if self.current_page == "chat" and self.page is not None:
+            self.refresh_status()
+            return
+
+        reuse = self._chat_page is not None
+        page = self._clear_page("chat")
+        if reuse:
+            self._refresh_chat_page()
+            self.refresh_status()
+            self.after_idle(self._schedule_chat_host_resize)
+            return
+        page.grid_rowconfigure(2, weight=1)
+        ttk.Label(page, text="Chat", style="Title.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        controls = ttk.Frame(page)
+        controls.grid(row=1, column=0, sticky="ew", pady=(6, 8))
+        self.chat_status_indicator = tk.Canvas(
+            controls, width=12, height=12, background=BG, highlightthickness=0
+        )
+        self.chat_status_indicator.pack(side="left", padx=(2, 6))
+        self.chat_status_label = ttk.Label(
+            controls, text="Checking Open WebUI…", style="Muted.TLabel"
+        )
+        self.chat_status_label.pack(side="left", padx=(0, 10))
+        ttk.Button(
+            controls, text="Refresh Chat", style="Action.TButton",
+            command=self._refresh_chat,
+        ).pack(side="right", padx=(5, 0))
+        ttk.Button(
+            controls, text="Open in Browser", style="Action.TButton",
+            command=self.open_chat,
+        ).pack(side="right", padx=5)
+        ttk.Button(
+            controls, text="Reconnect", style="Action.TButton",
+            command=self._reconnect_chat,
+        ).pack(side="right", padx=5)
+        self.chat_expand_button = ttk.Button(
+            controls, text="Expand Chat", style="Action.TButton",
+            command=self._toggle_chat_expanded,
+        )
+        self.chat_expand_button.pack(side="right", padx=5)
+        ttk.Button(
+            controls, text="Restart Chat Engine", style="Action.TButton",
+            command=self._restart_chat_engine,
+        ).pack(side="right", padx=5)
+
+        stage = ttk.Frame(page, style="Card.TFrame")
+        stage.grid(row=2, column=0, sticky="nsew", padx=2, pady=(0, 4))
+        stage.grid_columnconfigure(0, weight=1)
+        stage.grid_rowconfigure(0, weight=1)
+        
+        self.chat_browser_frame = ttk.Frame(stage, style="Card.TFrame")
+        self.chat_browser_frame.grid(row=0, column=0, sticky="nsew")
+        self.chat_notice = ttk.Frame(stage, style="Card.TFrame", padding=(20, 18))
+        self.chat_notice.grid(row=0, column=0, sticky="nsew")
+        self.chat_notice.grid_columnconfigure(0, weight=1)
+        self.chat_notice.grid_rowconfigure(0, weight=1)
+        self.chat_notice_label = ttk.Label(
+            self.chat_notice,
+            text="Checking the local Open WebUI service…",
+            style="CardValue.TLabel",
+            justify="center",
+            wraplength=680,
+        )
+        self.chat_notice_label.grid(row=0, column=0, sticky="s", pady=(0, 10))
+        self.chat_start_button = ttk.Button(
+            self.chat_notice,
+            text="Start Kim",
+            style="Accent.TButton",
+            command=self._start_chat_service,
+        )
+        self.chat_start_button.grid(row=1, column=0, sticky="n", pady=(0, 12))
+        
+        self.chat_browser_frame.bind("<Configure>", lambda _event: self._schedule_chat_host_resize())
+        self.chat_browser_frame.bind("<Map>", lambda _event: self._schedule_chat_host_resize())
+        self.chat_connection_status = "Checking"
+        self.chat_host_start_blocked = False
+        self._refresh_chat_page()
+        self.refresh_status()
+        self.after_idle(self._schedule_chat_host_resize)
+
+    def _chat_profile_directory(self) -> Path:
+        return chat_browser_profile_directory()
+
+    def _chat_host_executable(self) -> Path:
+        return CHAT_HOST_EXECUTABLE
+
+    def _on_chat_service_status(self, status: str) -> None:
+        self.chat_connection_status = status
+        if status == "Online" and self.current_page == "chat":
+            process = self.chat_host_process
+            if (
+                (process is None or process.poll() is not None)
+                and not self.chat_host_start_blocked
+                and not self.chat_restart_pending
+            ):
+                self._start_chat_host()
+        elif status != "Online":
+            self._set_chat_host_visible(False)
+        self._refresh_chat_page()
+
+    def _refresh_chat_page(self) -> None:
+        if self.current_page != "chat":
+            return
+        status_label = getattr(self, "chat_status_label", None)
+        indicator = getattr(self, "chat_status_indicator", None)
+        if status_label is None or not status_label.winfo_exists():
+            return
+
+        colours = {
+            "Online": GREEN,
+            "Starting": AMBER,
+            "Restarting": BLUE,
+            "Stopping": GREY,
+            "Offline": RED,
+            "Checking": AMBER,
+        }
+        status = self.chat_connection_status
+        if status == "Online" and self.chat_host_state != "ready":
+            colours["Online"] = RED if self.chat_host_state == "error" else AMBER
+        status_label.configure(
+            text=("Browser error" if self.chat_host_state == "error"
+                  else "Restarting browser…" if self.chat_restart_pending
+                  else "Chat ready" if self.chat_host_state == "ready"
+                  else "Server online · loading…") if status == "Online"
+            else "Kim is starting…" if status in {"Starting", "Restarting"}
+            else "Checking Open WebUI…" if status == "Checking"
+            else "Disconnected from Open WebUI",
+            foreground=colours.get(status, GREY),
+        )
+
+        if indicator is not None and indicator.winfo_exists():
+            indicator.delete("all")
+            indicator.create_oval(
+                2, 2, 10, 10, fill=colours.get(status, GREY), outline=""
+            )
+
+        if status == "Offline":
+            self._show_chat_notice("Kim is currently offline.", show_start=True)
+            self._set_chat_host_visible(False)
+        elif status in {"Starting", "Restarting", "Stopping"}:
+            self._show_chat_notice("Kim is starting. Chat will connect when the service is ready.")
+            self._set_chat_host_visible(False)
+        elif status != "Online":
+            self._show_chat_notice("Checking the local Open WebUI service…")
+            self._set_chat_host_visible(False)
+        elif self.chat_host_state == "error":
+            detail = self.chat_host_error or "The embedded browser could not start."
+            self._show_chat_notice(
+                f"Embedded Chat is unavailable.\n\n{detail}\n\n"
+                "Use Open in Browser as a fallback."
+            )
+            self._set_chat_host_visible(False)
+        elif self.chat_host_state != "ready":
+            self._show_chat_notice("Connecting to Kim's Open WebUI…")
+            self._set_chat_host_visible(False)
+        else:
+            if self.chat_notice is not None:
+                self.chat_notice.grid_remove()
+            # Show only after Tk has mapped and measured the browser area.
+            if self.tray_hidden:
+                self._set_chat_host_visible(False)
+            self._schedule_chat_host_resize()
+
+        if self.chat_start_button is not None and self.chat_start_button.winfo_exists():
+            self.chat_start_button.configure(
+                state="disabled" if status in {"Starting", "Restarting", "Stopping"} else "normal"
+            )
+
+    def _show_chat_notice(self, message: str, show_start: bool = False) -> None:
+        if self.chat_notice is not None:
+            self.chat_notice.grid()
+            self.chat_notice.lift()
+        if self.chat_notice_label is not None:
+            self.chat_notice_label.configure(text=message)
+        if self.chat_start_button is not None:
+            if show_start:
+                self.chat_start_button.grid()
+            else:
+                self.chat_start_button.grid_remove()
+
+    def _set_chat_host_visible(self, visible: bool) -> None:
+        if visible == getattr(self, "chat_host_visible", False):
+            return
+        command = "show" if visible else "hide"
+        if self._send_chat_host_command(command):
+            self.chat_host_visible = visible
+            self._write_service_log("chat", "Browser visibility: " + command)
+
+    def _schedule_chat_host_resize(self) -> None:
+        if self.current_page != "chat" or self.chat_browser_frame is None:
+            return
+        if self.chat_resize_after_id is not None:
+            try:
+                self.after_cancel(self.chat_resize_after_id)
+            except tk.TclError:
+                pass
+        self.chat_resize_after_id = self.after(30, self._resize_chat_host)
+
+    def _resize_chat_host(self) -> None:
+        self.chat_resize_after_id = None
+        if (
+            self.current_page != "chat"
+            or self.chat_browser_frame is None
+            or not self.chat_browser_frame.winfo_exists()
+        ):
+            return
+        width = self.chat_browser_frame.winfo_width()
+        height = self.chat_browser_frame.winfo_height()
+        if width <= 1 or height <= 1:
+            return
+        if (self.chat_host_state != "ready" or self.tray_hidden
+                or self.chat_connection_status != "Online"
+                or not self.chat_browser_frame.winfo_ismapped()):
+            return
+        # The native panel is the sole child of the dedicated browser frame.
+        if not self._send_chat_host_command("resize", 0, 0, width, height):
+            if not self.chat_host_visible:
+                self._write_service_log("chat", "Browser resize command failed")
+            return
+        if not self.chat_host_visible:
+            self._write_service_log("chat", f"Mapped browser frame {width}x{height}")
+        self._set_chat_host_visible(True)
+
+    def _start_chat_host(self) -> None:
+        process = self.chat_host_process
+        if process is not None and process.poll() is None:
+            return
+        host_executable = self._chat_host_executable()
+        if not host_executable.is_file():
+            self.chat_host_state = "error"
+            self.chat_host_error = (
+                f"Run {APP_DIR / 'Build-ChatHost.cmd'} to build the embedded browser component."
+            )
+            self.chat_host_start_blocked = True
+            self._refresh_chat_page()
+            return
+
+        try:
+            url = str(self.settings["kim_chat_url"]).rstrip("/")
+            _require_local_url(url)
+            profile_directory = self._chat_profile_directory()
+            profile_directory.mkdir(parents=True, exist_ok=True)
+            arguments = [
+                str(host_executable),
+                f"--parent={int(self.chat_browser_frame.winfo_id())}",
+                f"--url={url}",
+                f"--profile={profile_directory}",
+            ]
+            process = subprocess.Popen(
+                arguments,
+                cwd=str(host_executable.parent),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, ValueError, KeyError) as error:
+            self.chat_host_state = "error"
+            self.chat_host_error = str(error)
+            self.chat_host_start_blocked = True
+            self._refresh_chat_page()
+            return
+
+        self._write_service_log("chat", "Started embedded browser process")
+        self.chat_host_process = process
+        self.chat_host_state = "starting"
+        self.chat_host_error = ""
+        self.chat_host_hwnd = 0
+        self.chat_host_visible = False
+        self._refresh_chat_page()
+        try:
+            threading.Thread(
+                target=self._read_chat_host_output,
+                args=(process,),
+                daemon=True,
+                name="Kim-Chat-WebView2",
+            ).start()
+        except RuntimeError as error:
+            self.chat_host_error = f"Could not monitor the embedded browser: {error}"
+            self.chat_host_state = "error"
+            self.chat_host_start_blocked = True
+            self._send_chat_host_command("close")
+            self._refresh_chat_page()
+
+    def _read_chat_host_output(self, process: subprocess.Popen[str]) -> None:
+        stream = process.stdout
+        if stream is None:
+            self.chat_queue.put({
+                "type": "host_error", "message": "The embedded browser did not provide a status stream.",
+                "process": process,
+            })
+            return
+        try:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    event = {"type": "host_error", "message": line.strip()}
+                if isinstance(event, dict):
+                    event["process"] = process
+                    self.chat_queue.put(event)
+        except OSError as error:
+            self.chat_queue.put({
+                "type": "host_error", "message": str(error), "process": process,
+            })
+        finally:
+            stream.close()
+            return_code = process.wait()
+            self.chat_queue.put({
+                "type": "host_exited", "returncode": return_code, "process": process,
+            })
+
+    def _poll_chat_queue(self) -> None:
+        try:
+            while True:
+                event = self.chat_queue.get_nowait()
+                process = event.get("process")
+                if process is not self.chat_host_process:
+                    continue
+                event_type = event.get("type")
+                if event_type in ("attached", "ready", "navigation_error", "error", "host_error", "host_exited"):
+                    self._write_service_log("chat", "Browser event: " + event_type)
+                if event_type == "attached":
+                    try:
+                        self.chat_host_hwnd = int(event.get("hwnd", 0))
+                    except (TypeError, ValueError):
+                        self.chat_host_hwnd = 0
+                    self._schedule_chat_host_resize()
+                    if self.current_page != "chat" or self.tray_hidden:
+                        self._set_chat_host_visible(False)
+                elif event_type == "ready":
+                    self.chat_host_state = "ready"
+                    self.chat_host_error = ""
+                    self.chat_host_start_blocked = False
+                    self._refresh_chat_page()
+                elif event_type == "navigation_error":
+                    self.chat_host_state = "error"
+                    self.chat_host_error = str(
+                        event.get("message", "The local chat page could not be loaded.")
+                    )
+                    self._refresh_chat_page()
+                elif event_type in {"error", "host_error"}:
+                    self.chat_host_state = "error"
+                    self.chat_host_error = str(event.get("message", "The browser host failed."))
+                    self.chat_host_start_blocked = True
+                    self._refresh_chat_page()
+                elif event_type == "host_exited":
+                    unexpected = not self.chat_restart_pending
+                    self.chat_host_process = None
+                    self.chat_host_hwnd = 0
+                    self.chat_host_visible = False
+                    if unexpected:
+                        self.chat_host_state = "error"
+                        if not self.chat_host_error:
+                            self.chat_host_error = (
+                                "The embedded browser closed unexpectedly "
+                                f"(exit code {event.get('returncode')})."
+                            )
+                        self.chat_host_start_blocked = True
+                    else:
+                        self.chat_host_state = "stopped"
+                    restart = self.chat_restart_pending
+                    self.chat_restart_pending = False
+                    if restart:
+                        self.chat_host_start_blocked = False
+                    self._refresh_chat_page()
+                    if restart and self.current_page == "chat":
+                        self._on_chat_service_status(self.chat_connection_status)
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_chat_queue)
+
+    def _send_chat_host_command(self, command: str, *values: int) -> bool:
+        process = getattr(self, "chat_host_process", None)
+        if process is None or process.poll() is not None or process.stdin is None:
+            return False
+        line = "|".join((command,) + tuple(str(value) for value in values))
+        try:
+            with self.chat_host_lock:
+                process.stdin.write(line + "\n")
+                process.stdin.flush()
+            return True
+        except (BrokenPipeError, OSError, ValueError):
+            return False
+
+    def _restart_chat_engine(self) -> None:
+        """Restart only the owned WebView2 helper, keeping its profile and both servers."""
+        self._write_service_log("chat", "Requested browser restart")
+        self._set_chat_host_visible(False)
+        self.chat_restart_pending = False
+        try:
+            self._close_chat_host()
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            self.chat_host_state = "error"
+            self.chat_host_error = "Could not close the embedded browser. Please try again."
+            self.chat_host_start_blocked = True
+            self._refresh_chat_page()
+            return
+        self.chat_host_hwnd = 0
+        self.chat_host_state = "stopped"
+        self.chat_host_error = ""
+        self.chat_host_start_blocked = False
+        self._on_chat_service_status(self.chat_connection_status)
+        self.refresh_status()
+
+    def _refresh_chat(self) -> None:
+        if self.chat_connection_status != "Online":
+            self.refresh_status()
+            return
+        if self.chat_host_state == "ready" and self._send_chat_host_command("reload"):
+            return
+        self._start_chat_host()
+
+    def _reconnect_chat(self) -> None:
+        self.chat_host_start_blocked = False
+        if self.chat_connection_status != "Online":
+            process = self.chat_host_process
+            if process is not None and process.poll() is None and self.chat_host_state == "error":
+                self.chat_restart_pending = True
+                if not self._send_chat_host_command("close"):
+                    self.chat_restart_pending = False
+                    self.chat_host_start_blocked = True
+            self._begin_service_action("start", open_chat_when_ready=False)
+            self.refresh_status()
+            return
+        process = self.chat_host_process
+        if process is not None and process.poll() is None:
+            if self.chat_host_state == "error":
+                self.chat_restart_pending = True
+                if not self._send_chat_host_command("close"):
+                    self.chat_restart_pending = False
+                    self.chat_host_start_blocked = True
+                return
+            if self.chat_host_state == "ready":
+                self._send_chat_host_command("reload")
+                return
+        self._start_chat_host()
+
+    def _start_chat_service(self) -> None:
+        self._begin_service_action("start", open_chat_when_ready=False)
+
+    def _toggle_chat_expanded(self) -> None:
+        self._set_chat_expanded(not self.chat_expanded)
+
+    def _set_chat_expanded(self, expanded: bool) -> None:
+        if self.chat_expanded == expanded or self.current_page != "chat":
+            return
+        if self.sidebar is None or self.main_area is None or self.header is None:
+            return
+        self.chat_expanded = expanded
+        if expanded:
+            self.chat_restore_state = self.state()
+            self.chat_restore_geometry = self.geometry()
+            self.sidebar.grid_remove()
+            self.header.grid_remove()
+            self.main_area.configure(padding=8)
+            self.main_area.grid_rowconfigure(0, weight=0)
+            self.scroll_host.grid(row=0, column=0, sticky="nsew")
+            self.chat_expand_button.configure(text="Restore Layout")
+            if self.chat_restore_state != "zoomed":
+                self.state("zoomed")
+        else:
+            self.sidebar.grid()
+            self.header.grid(row=0, column=0, sticky="ew", pady=(0, 14))
+            self.main_area.configure(padding=(25, 19, 25, 18))
+            self.main_area.grid_rowconfigure(0, weight=0)
+            self.scroll_host.grid(row=1, column=0, sticky="nsew")
+            self.chat_expand_button.configure(text="Expand Chat")
+            if self.chat_restore_state == "normal":
+                self.state("normal")
+                if self.chat_restore_geometry:
+                    self.geometry(self.chat_restore_geometry)
+        self._schedule_chat_host_resize()
 
     def _layout_action_cells(self) -> None:
         if not self.action_cells or not self.page:
@@ -1711,7 +2252,7 @@ class ControlCentre(tk.Tk):
         if self.log_text is None or not self.log_text.winfo_exists():
             return
         sections: list[str] = []
-        for service, title in (("ollama", "OLLAMA"), ("webui", "OPEN WEBUI")):
+        for service, title in (("chat", "CHAT ENGINE"), ("ollama", "OLLAMA"), ("webui", "OPEN WEBUI")):
             path = LOG_DIR / f"{service}.log"
             try:
                 content = path.read_text(encoding="utf-8", errors="replace")
@@ -1991,6 +2532,8 @@ class ControlCentre(tk.Tk):
             _require_local_url(webui_url)
             with urllib.request.urlopen(webui_url, timeout=2.5) as response:
                 services["webui"] = ("Online", f"HTTP {response.status}")
+        except urllib.error.HTTPError as error:
+            services["webui"] = ("Online", f"HTTP {error.code}")
         except (OSError, urllib.error.URLError, ValueError) as error:
             services["webui"] = ("Offline", self._short_error(error))
         try:
@@ -2104,6 +2647,9 @@ class ControlCentre(tk.Tk):
                     for service, (status, _detail) in services.items():
                         if service in self.service_states and self.service_states[service] not in SERVICE_STATES:
                             self.service_states[service] = status
+                    webui_status = services.get("webui")
+                    if isinstance(webui_status, tuple) and len(webui_status) == 2:
+                        self._on_chat_service_status(str(webui_status[0]))
                 if isinstance(model, tuple) and len(model) == 2:
                     self.latest_services["model"] = model
                 if isinstance(metrics, dict):
@@ -2128,6 +2674,8 @@ class ControlCentre(tk.Tk):
                     status = str(event["status"])
                     self.service_states[service] = status
                     self.latest_services[service] = (status, str(event.get("detail", "")))
+                    if service == "webui":
+                        self._on_chat_service_status(status)
                     if self.current_page == "dashboard":
                         self._render_dashboard()
                 elif event_type == "finished":
@@ -2220,16 +2768,21 @@ class ControlCentre(tk.Tk):
     def _show_control_centre(self, show_dashboard: bool = True) -> None:
         if show_dashboard:
             self.show_dashboard()
+        self.tray_hidden = False
         self.deiconify()
         self.state("normal")
         self.lift()
         self.focus_force()
+        if self.current_page == "chat":
+            self._refresh_chat_page()
 
     def _on_window_close(self) -> None:
         if not bool(self.settings.get("tray_on_close", False)):
             self.destroy()
             return
         if self.tray_ready:
+            self.tray_hidden = True
+            self._set_chat_host_visible(False)
             self.withdraw()
             return
         messagebox.showwarning(
@@ -2239,10 +2792,43 @@ class ControlCentre(tk.Tk):
         )
 
     def destroy(self) -> None:
+        try:
+            self._close_chat_host()
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            self._write_service_log("chat", "Browser shutdown failed")
         tray = getattr(self, "tray", None)
         if tray is not None:
             tray.stop()
         super().destroy()
+
+    def _close_chat_host(self) -> None:
+        process = getattr(self, "chat_host_process", None)
+        if process is None:
+            return
+        self.chat_host_visible = False
+        if process.poll() is None:
+            try:
+                if process.stdin is not None:
+                    process.stdin.write("close\n")
+                    process.stdin.flush()
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
+            except (OSError, ValueError):
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=2)
+        self.chat_host_process = None
+        if process.stdin is not None:
+            try:
+                process.stdin.close()
+            except (OSError, ValueError):
+                pass
 
     def _animate_status(self) -> None:
         if any(state in SERVICE_STATES for state in self.service_states.values()):
@@ -2349,7 +2935,7 @@ class ControlCentre(tk.Tk):
     def restart_kim(self) -> None:
         self._begin_service_action("restart")
 
-    def _begin_service_action(self, action: str) -> None:
+    def _begin_service_action(self, action: str, open_chat_when_ready: bool = True) -> None:
         if self.operation_active:
             return
         if action in {"stop", "restart"}:
@@ -2376,7 +2962,7 @@ class ControlCentre(tk.Tk):
         try:
             threading.Thread(
                 target=self._service_action_worker,
-                args=(action,),
+                args=(action, open_chat_when_ready),
                 daemon=True,
                 name=f"Kim-{action}",
             ).start()
@@ -2387,13 +2973,14 @@ class ControlCentre(tk.Tk):
                     button.configure(state="normal")
             messagebox.showerror("Could not start service operation", str(error))
 
-    def _service_action_worker(self, action: str) -> None:
+    def _service_action_worker(self, action: str, open_chat_when_ready: bool = True) -> None:
         try:
             if action in {"stop", "restart"}:
                 self._stop_managed_services()
             if action in {"start", "restart"}:
                 self._start_services(restarting=action == "restart")
-                self.operation_queue.put({"type": "open_chat"})
+                if open_chat_when_ready:
+                    self.operation_queue.put({"type": "open_chat"})
             if action == "stop":
                 self.operation_queue.put({
                     "type": "info",
@@ -2514,6 +3101,8 @@ class ControlCentre(tk.Tk):
                 _require_local_url(url)
                 with urllib.request.urlopen(url, timeout=2.5):
                     return True
+            except urllib.error.HTTPError:
+                return True
             except (OSError, ValueError, urllib.error.URLError):
                 return False
         raise ValueError(f"Unknown service: {service}")

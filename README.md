@@ -1,8 +1,8 @@
 # Kim Control Centre
 
-Version **V1.3.0** is a local Windows dashboard for managing Kim's Ollama and
+Version **V1.4.0** is a local Windows dashboard for managing Kim's Ollama and
 Open WebUI services, monitoring system performance and memory, and viewing
-server logs.
+server logs. It also embeds the existing local Open WebUI chat in a Chat page.
 
 ## Requirements
 
@@ -10,10 +10,52 @@ server logs.
 - Python 3.13 (preferred) or Python 3.12 with Tkinter
 - Ollama and Open WebUI for local AI service controls
 - NVIDIA drivers and `nvidia-smi` for GPU measurements
+- Microsoft Edge WebView2 Runtime for embedded Chat (the installed Evergreen
+  runtime is used)
+- .NET Framework 4.8 for the optional WinForms WebView2 host
 
-The application uses Python standard libraries and Windows APIs only. No
-third-party packages are required, so no `requirements.txt` or Open WebUI
-environment changes are needed.
+The dashboard and Chat integration do not add packages to the Control Centre
+Python environment or Open WebUI's Python environment. The separate browser
+host uses Microsoft's pinned WebView2 NuGet package.
+
+## Embedded Chat
+
+Run `Build-ChatHost.cmd` once to build the separate .NET Framework 4.8
+WebView2 host. It uses the installed .NET Framework compiler and MSBuild,
+downloads the pinned Microsoft.Web.WebView2 package into the ignored
+`webview2_host\.packages` build cache if needed, verifies its SHA-512 hash,
+and builds the host under `webview2_host\bin\Release`. No .NET 10 SDK or
+Python package is installed. On this computer, MSBuild warns that the .NET
+Framework 4.8 targeting pack is absent, then successfully compiles using
+framework assemblies from the installed runtime's GAC; no targeting pack was
+installed. If the host has not been built, the dashboard still starts and
+Chat explains how to build it; **Open in Browser** remains available as a
+fallback.
+
+The embedded browser is created on first entry to Chat and reused rather than
+duplicated. It displays the existing Open WebUI at the configured local
+`kim_chat_url`; it does not create or alter Open WebUI data, models,
+personalities, memories, profile pictures or conversations. Sign in within
+the embedded page if requested. WebView2 profile data, including its
+browser-managed sign-in state, is stored under
+`%LOCALAPPDATA%\KimControlCentre\WebView2`, outside the project and
+`settings.json`.
+
+The compact toolbar shows connection status and offers Refresh Chat, Open in
+Browser, Reconnect and Expand Chat. Offline Chat shows **“Kim is currently
+offline.”** and a Start Kim action that uses the existing service manager.
+Routine status checks do not reload an open conversation. The embedded host
+allows top-level navigation only to the configured local Open WebUI origin;
+external HTTP(S) links open in the system browser. It exposes no Python API
+to page content. WebView2 handles microphone permissions using its normal
+browser permission flow; the host does not grant device permissions
+automatically. Microphone, speech and file features depend on the Open WebUI
+version and WebView2 support.
+
+The helper stays hidden while another dashboard page is selected so returning
+to Chat can reuse its active browser session. It closes when the Control
+Centre exits. Minimise-to-tray keeps the dashboard and helper alive; the
+embedded browser is not started merely by launching the dashboard.
 
 ## Start the application
 
@@ -97,6 +139,9 @@ Settings include the launch paths for `Start-Kim.cmd`, VS Code, ACE-Step and
 Not A Band Radio, a project directory, refresh interval, tray behaviour,
 startup options and one of six accent colours. Dark navy remains the
 background. Do not put passwords or API tokens in settings.
+
+An existing V1.3.0 Windows Startup shortcut is reused in place to preserve
+the configured startup behaviour; new shortcuts use the V1.4.0 name.
 
 **Open GitHub Repository** intentionally opens this project's GitHub page in
 your browser.

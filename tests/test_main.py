@@ -72,6 +72,89 @@ class UpgradeTests(unittest.TestCase):
             self.assertEqual(settings["accent_colour"], "Cyan")
             self.assertEqual(json.loads(settings_path.read_text(encoding="utf-8")), personal)
 
+    def test_chat_profile_uses_dedicated_per_user_app_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(main.os.environ, {"LOCALAPPDATA": directory}):
+                profile = main.chat_browser_profile_directory()
+        self.assertEqual(profile, Path(directory) / "KimControlCentre" / "WebView2")
+        self.assertNotEqual(profile, main.APP_DIR)
+
+    def test_startup_shortcut_keeps_existing_v130_link_and_uses_v140_for_new_links(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            main.os.environ, {"APPDATA": directory}
+        ):
+            startup = (
+                Path(directory) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+            )
+            current = startup / "Kim Control Centre V1.4.0.lnk"
+            self.assertEqual(main.startup_shortcut_path(), current)
+            legacy = startup / main.LEGACY_STARTUP_SHORTCUT
+            legacy.parent.mkdir(parents=True)
+            legacy.touch()
+            self.assertEqual(main.startup_shortcut_path(), legacy)
+
+    def test_chat_status_poll_does_not_reload_an_existing_conversation(self):
+        app = main.ControlCentre.__new__(main.ControlCentre)
+        app.current_page = "chat"
+        app.chat_connection_status = "Checking"
+        app.chat_host_process = FakeProcess()
+        app.chat_host_start_blocked = False
+        app.chat_restart_pending = False
+        app._start_chat_host = Mock()
+        app._refresh_chat_page = Mock()
+        app._set_chat_host_visible = Mock()
+        app._on_chat_service_status("Online")
+        app._start_chat_host.assert_not_called()
+        app._refresh_chat_page.assert_called_once()
+
+    def test_unexpected_host_exit_keeps_error_state_after_navigation_error(self):
+        app = main.ControlCentre.__new__(main.ControlCentre)
+        process = FakeProcess()
+        app.chat_queue = queue.Queue()
+        app.chat_queue.put({"type": "host_exited", "returncode": 1, "process": process})
+        app.chat_host_process = process
+        app.chat_host_hwnd = 101
+        app.chat_host_visible = True
+        app.chat_host_state = "ready"
+        app.chat_host_error = "Navigation failed"
+        app.chat_host_start_blocked = False
+        app.chat_restart_pending = False
+        app.current_page = "chat"
+        app.chat_connection_status = "Online"
+        app._refresh_chat_page = Mock()
+        app.after = Mock()
+        app._poll_chat_queue()
+        self.assertEqual(app.chat_host_state, "error")
+        self.assertEqual(app.chat_host_error, "Navigation failed")
+        self.assertTrue(app.chat_host_start_blocked)
+        self.assertIsNone(app.chat_host_process)
+
+    def test_chat_server_requiring_sign_in_is_still_available(self):
+        app = main.ControlCentre.__new__(main.ControlCentre)
+        app.settings = {"kim_chat_url": "http://127.0.0.1:8080"}
+        auth_response = main.urllib.error.HTTPError(
+            "http://127.0.0.1:8080", 401, "Sign in required", {}, None
+        )
+        with patch.object(main.urllib.request, "urlopen", side_effect=auth_response):
+            self.assertTrue(app._service_is_online("webui"))
+
+    def test_chat_start_does_not_open_external_browser_after_service_start(self):
+        app = main.ControlCentre.__new__(main.ControlCentre)
+        app.operation_queue = queue.Queue()
+        app._start_services = Mock()
+        app._service_action_worker("start", open_chat_when_ready=False)
+        event_types = []
+        while not app.operation_queue.empty():
+            event_types.append(app.operation_queue.get_nowait()["type"])
+        self.assertEqual(event_types, ["finished"])
+
+        app.operation_queue = queue.Queue()
+        app._service_action_worker("start")
+        event_types = []
+        while not app.operation_queue.empty():
+            event_types.append(app.operation_queue.get_nowait()["type"])
+        self.assertEqual(event_types, ["open_chat", "finished"])
+
     def test_ico_wraps_scaled_png_without_modifying_profile(self):
         with tempfile.TemporaryDirectory() as directory:
             profile_path = Path(directory) / "original.png"
