@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 
 APP_DIR = Path(__file__).resolve().parent
 SETTINGS_FILE = APP_DIR / "settings.json"
-APP_VERSION = "V1.5.1"
+APP_VERSION = "V1.6.1"
 CHAT_HOST_EXECUTABLE = APP_DIR / "webview2_host" / "bin" / "Release" / "KimChatHost.exe"
 LEGACY_STARTUP_SHORTCUT = "Kim Control Centre V1.3.0.lnk"
 DEFAULT_SETTINGS = {
@@ -900,6 +900,7 @@ class MusicStudio:
         self.app, self.page = app, page
         self.events = queue.Queue()
         self.viewer = self.dashboard = self.api = None
+        self.auto_pending = True
         self.checking = self.failed = self.shown = False
         self.last_size = None
         self.next_check = 0
@@ -938,8 +939,7 @@ class MusicStudio:
     def launch(self):
         if self.state[1] != "Offline" or (self.api and self.api.poll() is None):
             return
-        if not messagebox.askyesno("Start ACE-Step API?", "Start the original launcher in a separate console? It checks for updates and may install dependencies or models. Running Gradio too can use extra VRAM."):
-            return
+        self.auto_pending = False
         try:
             with socket.socket() as probe:
                 probe.settimeout(.3)
@@ -950,8 +950,11 @@ class MusicStudio:
                 return
             if not (ACE_ROOT / "start_api_server.bat").is_file():
                 raise FileNotFoundError("Missing ACE-Step launcher")
-            self.api = subprocess.Popen([os.environ["COMSPEC"], "/d", "/c", "start_api_server.bat"],
-                                        cwd=str(ACE_ROOT), creationflags=subprocess.CREATE_NEW_CONSOLE)
+            # Keep cmd syntax intact, including the space in the installation path.
+            shell = os.environ.get("COMSPEC") or "cmd.exe"
+            command = f'"{shell}" /d /c title Kim ACE-Step API 8001 && cd /d "{ACE_ROOT}" && call start_api_server.bat || pause'
+            self.api = subprocess.Popen(command, executable=shell, cwd=str(ACE_ROOT),
+                                        creationflags=subprocess.CREATE_NEW_CONSOLE)
             self.start.configure(state="disabled")
             self.next_check = 0
         except (OSError, KeyError) as error:
@@ -971,6 +974,10 @@ class MusicStudio:
 
     def handle(self, studio, api):
         self.state = studio, api
+        if self.auto_pending and api in ("Online", "Offline", "Key required"):
+            self.auto_pending = False
+            if api == "Offline":
+                self.launch()
         if studio == "Offline" and self.dashboard is None and not self.failed:
             try:
                 if not all((STUDIO_ROOT / name).is_file() for name in ("dashboard.py", "index.html", "style.css", "app.js")):
@@ -1552,6 +1559,7 @@ class ControlCentre(tk.Tk):
         page = self._clear_page("music")
         if self.music is None:
             self.music = MusicStudio(self, page)
+        self.music.auto_pending = True
         self.music.next_check = 0
 
     def show_chat(self) -> None:
