@@ -1,0 +1,9 @@
+{
+  "ai_directory": "E:\\AI stuff",
+  "projects_directory": "E:\\AI stuff\\Projects",
+  "ollama_directory": "E:\\AI stuff\\Ollama",
+  "open_webui_directory": "E:\\AI stuff\\OpenWebUI",
+  "ollama_api": "http://127.0.0.1:11434",
+  "kim_chat_url": "http://127.0.0.1:8080",
+  "start_kim_cmd": "E:\\AI stuff\\Start-Kim.cmd"
+}
