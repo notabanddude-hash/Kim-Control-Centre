@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 
 APP_DIR = Path(__file__).resolve().parent
 SETTINGS_FILE = APP_DIR / "settings.json"
-APP_VERSION = "V1.4.2"
+APP_VERSION = "V1.5.1"
 CHAT_HOST_EXECUTABLE = APP_DIR / "webview2_host" / "bin" / "Release" / "KimChatHost.exe"
 LEGACY_STARTUP_SHORTCUT = "Kim Control Centre V1.3.0.lnk"
 DEFAULT_SETTINGS = {
@@ -851,6 +851,251 @@ GRAPH_SERIES = {
 }
 
 
+import http.client
+import socket
+
+ACE_ROOT = Path(r"E:\Music ai\ACE-Step-1.5")
+STUDIO_ROOT = ACE_ROOT / "Kim-Music-Studio"
+STUDIO_URL = "http://127.0.0.1:8765"
+
+
+def music_port_free(port):
+    # A timeout alone cannot distinguish an unused port from a busy server.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+
+
+def music_probe(port):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        if port == 8765:
+            conn.request("GET", "/")
+            response = conn.getresponse()
+            return "Online" if response.status == 200 and response.read(65536) == (STUDIO_ROOT / "index.html").read_bytes() else "Port occupied"
+        token = os.environ.get("ACESTEP_API_KEY")
+        headers = {"Authorization": "Bearer " + token} if token else {}
+        conn.request("GET", "/v1/models", headers=headers)
+        response = conn.getresponse()
+        if response.status in (401, 403):
+            return "Key required"
+        if response.status == 200 and isinstance(json.loads(response.read(262144)), (dict, list)):
+            return "Online"
+        return "Check server"
+    except (ConnectionRefusedError, TimeoutError):
+        return "Offline" if music_port_free(port) else "Busy or blocked"
+    except (OSError, ValueError, http.client.HTTPException):
+        return "Connection error"
+    finally:
+        conn.close()
+
+
+class MusicStudio:
+    def __init__(self, app, page):
+        self.app, self.page = app, page
+        self.events = queue.Queue()
+        self.viewer = self.dashboard = self.api = None
+        self.checking = self.failed = self.shown = False
+        self.last_size = None
+        self.next_check = 0
+        self.state = ("Checking", "Checking")
+        page.grid_rowconfigure(2, weight=1)
+        bar = ttk.Frame(page)
+        bar.grid(row=0, column=0, sticky="ew", pady=5)
+        ttk.Label(bar, text="Music Studio", style="Title.TLabel").pack(side="left")
+        for title, action in (("Resources", app.show_resources), ("Music folder", self.outputs),
+                              ("Open in Browser", self.browser), ("Retry view", self.retry)):
+            ttk.Button(bar, text=title, command=action, style="Action.TButton").pack(side="right", padx=2)
+        line = ttk.Frame(page)
+        line.grid(row=1, column=0, sticky="ew", pady=6)
+        self.start = ttk.Button(line, text="Start ACE-Step API", command=self.launch, style="Action.TButton", state="disabled")
+        self.start.pack(side="left")
+        self.label = ttk.Label(line, style="Muted.TLabel")
+        self.label.pack(side="left", padx=12)
+        self.frame = ttk.Frame(page, style="Card.TFrame")
+        self.frame.grid(row=2, column=0, sticky="nsew")
+        self.note = ttk.Label(page, text="Checking Music Studio…", style="Muted.TLabel")
+        self.note.grid(row=2, column=0)
+        self.tick()
+
+    def outputs(self):
+        try:
+            os.startfile(str(ACE_ROOT / "gradio_outputs"))
+        except OSError as error:
+            messagebox.showerror("Music folder", str(error))
+
+    def browser(self):
+        if self.state[0] == "Online":
+            webbrowser.open(STUDIO_URL)
+        else:
+            messagebox.showinfo("Music Studio", "Wait for Studio to come online or select Retry view.")
+
+    def launch(self):
+        if self.state[1] != "Offline" or (self.api and self.api.poll() is None):
+            return
+        if not messagebox.askyesno("Start ACE-Step API?", "Start the original launcher in a separate console? It checks for updates and may install dependencies or models. Running Gradio too can use extra VRAM."):
+            return
+        try:
+            with socket.socket() as probe:
+                probe.settimeout(.3)
+                if probe.connect_ex(("127.0.0.1", 8001)) == 0:
+                    return
+            if not music_port_free(8001):
+                self.next_check = 0
+                return
+            if not (ACE_ROOT / "start_api_server.bat").is_file():
+                raise FileNotFoundError("Missing ACE-Step launcher")
+            self.api = subprocess.Popen([os.environ["COMSPEC"], "/d", "/c", "start_api_server.bat"],
+                                        cwd=str(ACE_ROOT), creationflags=subprocess.CREATE_NEW_CONSOLE)
+            self.start.configure(state="disabled")
+            self.next_check = 0
+        except (OSError, KeyError) as error:
+            messagebox.showerror("ACE-Step", str(error))
+
+    def check(self):
+        try:
+            studio = music_probe(8765)
+        except Exception as error:
+            studio = type(error).__name__
+        try:
+            api = music_probe(8001)
+        except Exception as error:
+            api = type(error).__name__
+        result = studio, api
+        self.events.put(("status", result))
+
+    def handle(self, studio, api):
+        self.state = studio, api
+        if studio == "Offline" and self.dashboard is None and not self.failed:
+            try:
+                if not all((STUDIO_ROOT / name).is_file() for name in ("dashboard.py", "index.html", "style.css", "app.js")):
+                    raise FileNotFoundError("Missing dashboard files in " + str(STUDIO_ROOT))
+                if not music_port_free(8765):
+                    self.note.configure(text="Port 8765 busy. Rechecking…")
+                    return
+                self.dashboard = subprocess.Popen([str(Path(sys.executable).with_name("python.exe")), "dashboard.py", "--no-browser", "--port", "8765", "--ace-port", "8001"],
+                    cwd=str(STUDIO_ROOT), creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+            except OSError as error:
+                self.problem(str(error))
+        if studio != "Online" and self.dashboard and self.dashboard.poll() is not None:
+            self.problem("Dashboard exited. Check port 8765 and select Retry view.")
+        if studio == "Online" and not self.viewer and not self.failed and self.frame.winfo_ismapped():
+            self.attach()
+        elif not self.viewer and not self.failed:
+            self.note.configure(text="Starting Music Studio…" if studio == "Offline" else "Studio • " + studio)
+
+    def attach(self):
+        try:
+            exe = self.app._chat_host_executable()
+            profile = self.app._chat_profile_directory()
+            profile.mkdir(parents=True, exist_ok=True)
+            self.viewer = subprocess.Popen([str(exe), f"--parent={self.frame.winfo_id()}", "--url=" + STUDIO_URL,
+                "--profile=" + str(profile)], cwd=str(exe.parent), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            threading.Thread(target=self.read, args=(self.viewer,), daemon=True).start()
+            self.note.configure(text="Opening the music interface…")
+            self.deadline = time.monotonic() + 30
+        except OSError as error:
+            self.problem(str(error))
+
+    def read(self, proc):
+        try:
+            for line in proc.stdout:
+                try:
+                    self.events.put((proc, json.loads(line)["type"]))
+                except (ValueError, TypeError, KeyError):
+                    continue
+        finally:
+            self.events.put((proc, "exit"))
+
+    def send(self, line):
+        if self.viewer:
+            try:
+                self.viewer.stdin.write(line + "\n")
+                self.viewer.stdin.flush()
+            except (OSError, ValueError):
+                self.problem("Browser disconnected. Select Retry view.")
+
+    def hide(self):
+        if self.shown:
+            self.send("hide")
+        self.shown = False
+        self.last_size = None
+
+    def close_view(self):
+        proc, self.viewer = self.viewer, None
+        self.shown = False
+        self.last_size = None
+        if proc and proc.poll() is None:
+            try:
+                proc.stdin.write("close\n")
+                proc.stdin.flush()
+            except (OSError, ValueError):
+                pass
+
+    def problem(self, text):
+        self.failed = True
+        self.close_view()
+        self.note.configure(text=text)
+        self.note.grid()
+
+    def retry(self):
+        if self.viewer and not messagebox.askyesno("Reopen Studio?", "Unsaved text or audio in this view may be lost. Continue?"):
+            return
+        self.close_view()
+        if self.dashboard and self.dashboard.poll() is not None:
+            self.dashboard = None
+        self.failed = False
+        self.next_check = 0
+        self.note.configure(text="Checking Music Studio…")
+        self.note.grid()
+
+    def tick(self):
+        active = self.app.current_page == "music" and not self.app.tray_hidden
+        now = time.monotonic()
+        while not self.events.empty():
+            source, value = self.events.get_nowait()
+            if source == "status":
+                self.checking = False
+                if active:
+                    self.handle(*value)
+            elif source is self.viewer:
+                if value == "ready":
+                    self.deadline = None
+                    self.note.grid_remove()
+                elif value in ("exit", "error", "navigation_error"):
+                    self.problem("Music view unavailable. Select Retry view or Open in Browser.")
+        if not active:
+            self.hide()
+        else:
+            if now >= self.next_check and not self.checking:
+                self.checking = True
+                self.next_check = now + 4
+                threading.Thread(target=self.check, daemon=True).start()
+            studio, api = self.state
+            if api == "Offline" and self.api and self.api.poll() is None:
+                api = "Starting • check console"
+            self.start.configure(state="normal" if api == "Offline" else "disabled")
+            vram = self.app.latest_metrics.get("gpu_memory", ("—",))[0]
+            self.label.configure(text=f"Studio  {studio}     API  {api}     VRAM  {vram}")
+            if self.viewer and self.deadline and now > self.deadline:
+                self.problem("View timed out. Select Retry view.")
+            if self.viewer and not self.deadline and self.frame.winfo_ismapped():
+                size = self.frame.winfo_width(), self.frame.winfo_height()
+                if min(size) > 1 and size != self.last_size:
+                    self.last_size = size
+                    self.send(f"resize|0|0|{size[0]}|{size[1]}")
+                    if self.viewer and not self.shown:
+                        self.send("show")
+                        self.shown = self.viewer is not None
+        self.app.after(180 if active else 450, self.tick)
+
+
 class ControlCentre(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
@@ -879,6 +1124,7 @@ class ControlCentre(tk.Tk):
         self.service_indicators: dict[str, tk.Canvas] = {}
         self.setting_vars: dict[str, tk.StringVar] = {}
         self.page: ttk.Frame | None = None
+        self.music = None
         self._chat_page: ttk.Frame | None = None
         self.current_page = "dashboard"
         self.sidebar: ttk.Frame | None = None
@@ -1048,6 +1294,8 @@ class ControlCentre(tk.Tk):
                    command=self.show_dashboard).pack(fill="x", pady=3)
         ttk.Button(self.sidebar, text="▣   Chat", style="Nav.TButton",
                    command=self.show_chat).pack(fill="x", pady=3)
+        ttk.Button(self.sidebar, text="♫   Music Studio", style="Nav.TButton",
+                   command=self.show_music).pack(fill="x", pady=3)
         ttk.Button(self.sidebar, text="▤   Logs", style="Nav.TButton",
                    command=self.show_logs).pack(fill="x", pady=3)
         ttk.Button(self.sidebar, text="▣   Resources", style="Nav.TButton",
@@ -1111,7 +1359,10 @@ class ControlCentre(tk.Tk):
                 self.after_cancel(self.resource_refresh_after_id)
                 self.resource_refresh_after_id = None
         if self.page is not None:
-            if self.page is self._chat_page:
+            if self.current_page == "music" and self.music:
+                self.music.hide()
+                self.page.grid_remove()
+            elif self.page is self._chat_page:
                 self.page.grid_remove()
             else:
                 self.page.destroy()
@@ -1119,8 +1370,12 @@ class ControlCentre(tk.Tk):
         self.page_canvas.yview_moveto(0)
         self.page_canvas.itemconfigure(
             self.page_canvas_window,
-            height=self.page_canvas.winfo_height() if name == "chat" else 0,
+            height=self.page_canvas.winfo_height() if name in ("chat", "music") else 0,
         )
+        if name == "music" and self.music:
+            self.page = self.music.page
+            self.page.grid()
+            return self.page
         if name == "chat" and self._chat_page is not None:
             self.page = self._chat_page
             self.page.grid()
@@ -1134,7 +1389,7 @@ class ControlCentre(tk.Tk):
 
     def _resize_page_canvas(self, event: tk.Event) -> None:
         self.page_canvas.itemconfigure(self.page_canvas_window, width=event.width)
-        if self.current_page == "chat":
+        if self.current_page in ("chat", "music"):
             self.page_canvas.itemconfigure(
                 self.page_canvas_window, height=max(1, event.height)
             )
@@ -1290,6 +1545,14 @@ class ControlCentre(tk.Tk):
 
         self._render_dashboard()
         self.after_idle(self._draw_graph)
+
+    def show_music(self) -> None:
+        if self.current_page == "music":
+            return
+        page = self._clear_page("music")
+        if self.music is None:
+            self.music = MusicStudio(self, page)
+        self.music.next_check = 0
 
     def show_chat(self) -> None:
         if self.current_page == "chat" and self.page is not None:
@@ -2792,6 +3055,8 @@ class ControlCentre(tk.Tk):
         )
 
     def destroy(self) -> None:
+        if getattr(self, "music", None):
+            self.music.close_view()
         try:
             self._close_chat_host()
         except (OSError, ValueError, subprocess.TimeoutExpired):
