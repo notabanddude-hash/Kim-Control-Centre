@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import base64
 import csv
 import ipaddress
 import json
@@ -10,6 +11,7 @@ import os
 import queue
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -42,6 +44,11 @@ DEFAULT_SETTINGS = {
     "project_directory": str(APP_DIR),
     "profile_picture": "",
     "refresh_interval": 5,
+    "tray_on_close": False,
+    "start_with_windows": False,
+    "start_minimised_to_tray": False,
+    "auto_start_servers": False,
+    "accent_colour": "Cyan",
 }
 
 BG = "#0b1220"
@@ -57,6 +64,15 @@ AMBER = "#ffc857"
 PURPLE = "#b69cff"
 BLUE = "#58a6ff"
 GREY = "#8391a3"
+NAVY = "#0b1220"
+ACCENT_COLOURS = {
+    "Cyan": CYAN,
+    "Purple": "#b69cff",
+    "Blue": "#58a6ff",
+    "Green": "#3ddc97",
+    "Pink": "#ff72b6",
+    "Orange": "#ff9f43",
+}
 LOG_DIR = APP_DIR / "logs"
 MAX_LOG_BYTES = 1_000_000
 LOG_TAIL_BYTES = 750_000
@@ -69,7 +85,7 @@ class FILETIME(ctypes.Structure):
     _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
 
 
-def load_settings() -> dict[str, str | int]:
+def load_settings() -> dict[str, str | int | bool]:
     settings = DEFAULT_SETTINGS.copy()
     try:
         with SETTINGS_FILE.open("r", encoding="utf-8") as file:
@@ -80,6 +96,12 @@ def load_settings() -> dict[str, str | int]:
             value = stored.get(key)
             if key == "refresh_interval":
                 if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 60:
+                    settings[key] = value
+            elif isinstance(settings[key], bool):
+                if isinstance(value, bool):
+                    settings[key] = value
+            elif key == "accent_colour":
+                if isinstance(value, str) and value in ACCENT_COLOURS:
                     settings[key] = value
             elif isinstance(value, str):
                 cleaned = value.strip()
@@ -92,7 +114,7 @@ def load_settings() -> dict[str, str | int]:
     return settings
 
 
-def save_settings(settings: dict[str, str | int]) -> None:
+def save_settings(settings: dict[str, str | int | bool]) -> None:
     try:
         with SETTINGS_FILE.open("w", encoding="utf-8") as file:
             json.dump(settings, file, indent=2)
@@ -157,6 +179,49 @@ def get_ram_metrics() -> tuple[float, float, float]:
     used_gb = (status.ullTotalPhys - status.ullAvailPhys) / (1024**3)
     total_gb = status.ullTotalPhys / (1024**3)
     return float(status.dwMemoryLoad), used_gb, total_gb
+
+
+def get_ram_availability() -> tuple[float, float, float]:
+    if os.name != "nt":
+        raise OSError("Windows memory monitoring is unavailable on this platform.")
+    status = MEMORYSTATUSEX()
+    status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        raise OSError("Windows could not read memory status.")
+    total_gb = status.ullTotalPhys / (1024**3)
+    available_gb = status.ullAvailPhys / (1024**3)
+    used_gb = total_gb - available_gb
+    return total_gb, available_gb, used_gb
+
+
+def get_top_process_memory(limit: int = 10) -> list[tuple[str, int, float]]:
+    if os.name != "nt":
+        raise OSError("Windows process memory monitoring is unavailable on this platform.")
+    result = subprocess.run(
+        ["tasklist.exe", "/FO", "CSV", "/NH"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or "tasklist returned an error."
+        raise RuntimeError(detail)
+    processes: list[tuple[str, int, float]] = []
+    for row in csv.reader(result.stdout.splitlines()):
+        if len(row) < 5:
+            continue
+        match = re.search(r"([\d,]+)\s*K", row[-1], re.IGNORECASE)
+        if not match:
+            continue
+        try:
+            pid = int(row[1].replace(",", ""))
+            memory_mb = int(match.group(1).replace(",", "")) / 1024
+        except ValueError:
+            continue
+        processes.append((row[0], pid, memory_mb))
+    return sorted(processes, key=lambda process: process[2], reverse=True)[:limit]
 
 
 def get_ram_usage() -> str:
@@ -303,6 +368,473 @@ def append_service_log(service: str, line: str) -> None:
                 log_file.write(tail[tail.find(b"\n") + 1:])
 
 
+def _write_ico_from_png(png_bytes: bytes, icon_path: Path) -> None:
+    if len(png_bytes) < 24 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("The generated application icon is not a valid PNG.")
+    width, height = struct.unpack(">II", png_bytes[16:24])
+    if not 1 <= width <= 256 or not 1 <= height <= 256:
+        raise ValueError("Application icon PNG dimensions must be at most 256 pixels.")
+    directory = struct.pack("<HHH", 0, 1, 1)
+    entry = struct.pack(
+        "<BBBBHHII",
+        width % 256,
+        height % 256,
+        0,
+        0,
+        1,
+        32,
+        len(png_bytes),
+        22,
+    )
+    icon_path.write_bytes(directory + entry + png_bytes)
+
+
+def _draw_fallback_icon(image: tk.PhotoImage) -> None:
+    image.put(NAVY, to=(0, 0, image.width(), image.height()))
+    for y in range(13, 52):
+        for offset in range(-4, 5):
+            image.put(CYAN, to=(13 + offset, y, 14 + offset, y + 1))
+    for step in range(28):
+        x = 20 + step
+        upper_y = 33 - round(step * 0.68)
+        lower_y = 31 + round(step * 0.68)
+        for thickness in range(-3, 4):
+            image.put(CYAN, to=(x, upper_y + thickness, x + 1, upper_y + thickness + 1))
+            image.put(CYAN, to=(x, lower_y + thickness, x + 1, lower_y + thickness + 1))
+
+
+def create_application_icon(root: tk.Misc, profile_picture: str) -> Path:
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        icon_directory = Path(local_app_data) / "Kim Control Centre"
+    else:
+        icon_directory = Path.home() / "AppData" / "Local" / "Kim Control Centre"
+    icon_directory.mkdir(parents=True, exist_ok=True)
+    icon_path = icon_directory / "kim-control-centre.ico"
+    png_path = icon_directory / "kim-control-centre.png"
+    image: tk.PhotoImage | None = None
+    try:
+        if profile_picture:
+            image = tk.PhotoImage(master=root, file=profile_picture)
+            scale = max(1, (max(image.width(), image.height()) + 255) // 256)
+            if scale > 1:
+                image = image.subsample(scale, scale)
+        if image is None:
+            image = tk.PhotoImage(master=root, width=64, height=64)
+            _draw_fallback_icon(image)
+        image.write(str(png_path), format="png")
+        _write_ico_from_png(png_path.read_bytes(), icon_path)
+    except (OSError, tk.TclError, ValueError, struct.error):
+        fallback = tk.PhotoImage(master=root, width=64, height=64)
+        _draw_fallback_icon(fallback)
+        fallback.write(str(png_path), format="png")
+        _write_ico_from_png(png_path.read_bytes(), icon_path)
+    finally:
+        try:
+            png_path.unlink()
+        except FileNotFoundError:
+            pass
+    return icon_path
+
+
+def _run_powershell(script: str) -> subprocess.CompletedProcess[str]:
+    executable = shutil.which("powershell.exe")
+    if not executable:
+        raise OSError("Windows PowerShell was not found; startup shortcuts are unavailable.")
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    result = subprocess.run(
+        [executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or "Windows PowerShell returned an error."
+        raise OSError(detail)
+    return result
+
+
+def startup_shortcut_path() -> Path:
+    app_data = os.environ.get("APPDATA")
+    if not app_data:
+        raise OSError("Windows did not provide the current user's AppData directory.")
+    return (
+        Path(app_data)
+        / "Microsoft"
+        / "Windows"
+        / "Start Menu"
+        / "Programs"
+        / "Startup"
+        / "Kim Control Centre V1.3.0.lnk"
+    )
+
+
+def read_startup_shortcut(path: Path) -> tuple[str, str] | None:
+    if not path.exists():
+        return None
+    quoted_path = str(path).replace("'", "''")
+    script = (
+        "$shell = New-Object -ComObject WScript.Shell; "
+        f"$link = $shell.CreateShortcut('{quoted_path}'); "
+        "[pscustomobject]@{Target=$link.TargetPath;Arguments=$link.Arguments} "
+        "| ConvertTo-Json -Compress"
+    )
+    result = _run_powershell(script)
+    try:
+        details = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise OSError("Windows returned an invalid startup shortcut response.") from error
+    return str(details.get("Target", "")), str(details.get("Arguments", ""))
+
+
+def startup_shortcut_is_ours(path: Path) -> bool:
+    details = read_startup_shortcut(path)
+    if details is None:
+        return False
+    target, arguments = details
+    expected_target = Path(sys.executable).with_name("pythonw.exe")
+    try:
+        same_target = Path(target).resolve() == expected_target.resolve()
+    except OSError:
+        same_target = False
+    return same_target and str(Path(__file__).resolve()) in arguments
+
+
+def create_startup_shortcut(settings: dict[str, str | int | bool], icon_path: Path) -> Path:
+    shortcut = startup_shortcut_path()
+    shortcut.parent.mkdir(parents=True, exist_ok=True)
+    if shortcut.exists() and not startup_shortcut_is_ours(shortcut):
+        raise FileExistsError(f"A different shortcut already exists at:\n{shortcut}")
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    if not pythonw.is_file():
+        raise FileNotFoundError(f"Python's GUI executable was not found:\n{pythonw}")
+    arguments = [str(Path(__file__).resolve()), "--startup"]
+    if bool(settings.get("start_minimised_to_tray")):
+        arguments.append("--minimised-to-tray")
+    if bool(settings.get("auto_start_servers")):
+        arguments.append("--auto-start-servers")
+    ps_quote = lambda value: str(value).replace("'", "''")
+    script = (
+        "$shell = New-Object -ComObject WScript.Shell; "
+        f"$link = $shell.CreateShortcut('{ps_quote(shortcut)}'); "
+        f"$link.TargetPath = '{ps_quote(pythonw)}'; "
+        f"$link.Arguments = '{ps_quote(subprocess.list2cmdline(arguments))}'; "
+        f"$link.WorkingDirectory = '{ps_quote(APP_DIR)}'; "
+        f"$link.IconLocation = '{ps_quote(str(icon_path) + ',0')}'; "
+        "$link.WindowStyle = 7; $link.Save()"
+    )
+    _run_powershell(script)
+    return shortcut
+
+
+class WindowsTray:
+    WM_TRAY_CALLBACK = 0x8001
+    WM_TRAY_COMMAND = 0x8002
+    WM_TRAY_ICON_UPDATE = 0x8003
+    WM_CLOSE = 0x0010
+    WM_DESTROY = 0x0002
+    WM_CONTEXTMENU = 0x007B
+    WM_RBUTTONUP = 0x0205
+    WM_LBUTTONDBLCLK = 0x0203
+    NIM_ADD = 0
+    NIM_MODIFY = 1
+    NIM_DELETE = 2
+    NIM_SETVERSION = 4
+    NIF_MESSAGE = 1
+    NIF_ICON = 2
+    NIF_TIP = 4
+    IMAGE_ICON = 1
+    LR_LOADFROMFILE = 0x0010
+    LR_DEFAULTSIZE = 0x0040
+    TPM_RIGHTBUTTON = 0x0002
+    TPM_RETURNCMD = 0x0100
+
+    def __init__(self, icon_path: Path, events: queue.Queue[dict[str, str]]) -> None:
+        self.icon_path = icon_path
+        self.events = events
+        self.thread = threading.Thread(target=self._run, daemon=True, name="Kim-System-Tray")
+        self.thread_id = 0
+        self.window_handle = 0
+        self.stop_requested = threading.Event()
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stop_requested.set()
+        if self.window_handle:
+            ctypes.windll.user32.PostMessageW(self.window_handle, self.WM_CLOSE, 0, 0)
+        elif self.thread_id:
+            ctypes.windll.user32.PostThreadMessageW(self.thread_id, 0x0012, 0, 0)
+
+    def update_icon(self, icon_path: Path) -> None:
+        self.icon_path = icon_path
+        if self.window_handle:
+            ctypes.windll.user32.PostMessageW(
+                self.window_handle, self.WM_TRAY_ICON_UPDATE, 0, 0
+            )
+
+    def _run(self) -> None:
+        if os.name != "nt":
+            self.events.put({"type": "failed", "error": "The system tray is available on Windows only."})
+            return
+        if self.stop_requested.is_set():
+            return
+        try:
+            self._run_windows()
+        except Exception as error:
+            self.events.put({"type": "failed", "error": str(error)})
+
+    def _run_windows(self) -> None:
+        from ctypes import wintypes as win_types
+
+        user32 = ctypes.windll.user32
+        shell32 = ctypes.windll.shell32
+        kernel32 = ctypes.windll.kernel32
+        user32.RegisterClassW.restype = win_types.ATOM
+        user32.RegisterClassW.argtypes = [ctypes.c_void_p]
+        user32.CreateWindowExW.restype = win_types.HWND
+        user32.CreateWindowExW.argtypes = [
+            win_types.DWORD, win_types.LPCWSTR, win_types.LPCWSTR, win_types.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, win_types.HWND,
+            win_types.HMENU, win_types.HINSTANCE, win_types.LPVOID,
+        ]
+        user32.LoadImageW.restype = win_types.HANDLE
+        user32.LoadImageW.argtypes = [
+            win_types.HANDLE, win_types.LPCWSTR, win_types.UINT,
+            ctypes.c_int, ctypes.c_int, win_types.UINT,
+        ]
+        user32.CreatePopupMenu.restype = win_types.HMENU
+        user32.AppendMenuW.argtypes = [
+            win_types.HMENU, win_types.UINT, ctypes.c_size_t, win_types.LPCWSTR,
+        ]
+        user32.DefWindowProcW.restype = ctypes.c_ssize_t
+        user32.DefWindowProcW.argtypes = [
+            win_types.HWND, win_types.UINT, ctypes.c_size_t, ctypes.c_ssize_t,
+        ]
+        user32.DestroyWindow.argtypes = [win_types.HWND]
+        user32.DestroyIcon.argtypes = [win_types.HICON]
+        user32.DestroyMenu.argtypes = [win_types.HMENU]
+        user32.PostMessageW.argtypes = [
+            win_types.HWND, win_types.UINT, ctypes.c_size_t, ctypes.c_ssize_t,
+        ]
+        user32.GetCursorPos.argtypes = [ctypes.c_void_p]
+        user32.SetForegroundWindow.argtypes = [win_types.HWND]
+        user32.TrackPopupMenu.restype = win_types.UINT
+        user32.TrackPopupMenu.argtypes = [
+            win_types.HMENU, win_types.UINT, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, win_types.HWND, ctypes.c_void_p,
+        ]
+        shell32.Shell_NotifyIconW.argtypes = [win_types.DWORD, ctypes.c_void_p]
+        shell32.Shell_NotifyIconW.restype = win_types.BOOL
+        kernel32.GetModuleHandleW.restype = win_types.HMODULE
+        kernel32.GetModuleHandleW.argtypes = [win_types.LPCWSTR]
+        user32.GetMessageW.argtypes = [ctypes.c_void_p, win_types.HWND, win_types.UINT, win_types.UINT]
+        user32.TranslateMessage.argtypes = [ctypes.c_void_p]
+        user32.DispatchMessageW.argtypes = [ctypes.c_void_p]
+        self.thread_id = kernel32.GetCurrentThreadId()
+        lresult = ctypes.c_ssize_t
+        wparam = ctypes.c_size_t
+        lparam = ctypes.c_ssize_t
+        callback_type = ctypes.WINFUNCTYPE(lresult, win_types.HWND, win_types.UINT, wparam, lparam)
+
+        class GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_ulong),
+                ("Data2", ctypes.c_ushort),
+                ("Data3", ctypes.c_ushort),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        class NotifyIconData(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", win_types.DWORD),
+                ("hWnd", win_types.HWND),
+                ("uID", win_types.UINT),
+                ("uFlags", win_types.UINT),
+                ("uCallbackMessage", win_types.UINT),
+                ("hIcon", win_types.HICON),
+                ("szTip", win_types.WCHAR * 128),
+                ("dwState", win_types.DWORD),
+                ("dwStateMask", win_types.DWORD),
+                ("szInfo", win_types.WCHAR * 256),
+                ("uVersion", win_types.UINT),
+                ("szInfoTitle", win_types.WCHAR * 64),
+                ("dwInfoFlags", win_types.DWORD),
+                ("guidItem", GUID),
+                ("hBalloonIcon", win_types.HICON),
+            ]
+
+        class WindowClass(ctypes.Structure):
+            _fields_ = [
+                ("style", win_types.UINT),
+                ("lpfnWndProc", callback_type),
+                ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int),
+                ("hInstance", win_types.HINSTANCE),
+                ("hIcon", win_types.HICON),
+                ("hCursor", win_types.HANDLE),
+                ("hbrBackground", win_types.HBRUSH),
+                ("lpszMenuName", win_types.LPCWSTR),
+                ("lpszClassName", win_types.LPCWSTR),
+            ]
+
+        class Message(ctypes.Structure):
+            _fields_ = [
+                ("hwnd", win_types.HWND),
+                ("message", win_types.UINT),
+                ("wParam", wparam),
+                ("lParam", lparam),
+                ("time", win_types.DWORD),
+                ("pt_x", ctypes.c_long),
+                ("pt_y", ctypes.c_long),
+            ]
+
+        notify = NotifyIconData()
+        notify.cbSize = ctypes.sizeof(NotifyIconData)
+        notify.uID = 1
+        notify.uFlags = self.NIF_MESSAGE | self.NIF_ICON | self.NIF_TIP
+        notify.uCallbackMessage = self.WM_TRAY_CALLBACK
+        notify.szTip = "Kim Control Centre"
+
+        def append_menu(menu: int, command_id: int, label: str) -> None:
+            if not user32.AppendMenuW(menu, 0, command_id, label):
+                raise OSError("Windows could not create the system-tray menu.")
+
+        def show_context_menu(hwnd: int) -> None:
+            menu = user32.CreatePopupMenu()
+            if not menu:
+                self.events.put({"type": "failed", "error": "Windows could not create the system-tray menu."})
+                return
+            try:
+                append_menu(menu, 1, "Show Control Centre")
+                append_menu(menu, 2, "Open Kim Chat")
+                user32.AppendMenuW(menu, 0x0800, 0, None)
+                append_menu(menu, 3, "Start Kim")
+                append_menu(menu, 4, "Stop Kim")
+                append_menu(menu, 5, "Restart Kim")
+                user32.AppendMenuW(menu, 0x0800, 0, None)
+                append_menu(menu, 6, "Settings")
+                append_menu(menu, 7, "Exit Control Centre")
+                point = wintypes.POINT()
+                if not user32.GetCursorPos(ctypes.byref(point)):
+                    raise OSError("Windows could not locate the pointer for the tray menu.")
+                user32.SetForegroundWindow(hwnd)
+                selected = user32.TrackPopupMenu(
+                    menu,
+                    self.TPM_RIGHTBUTTON | self.TPM_RETURNCMD,
+                    point.x,
+                    point.y,
+                    0,
+                    hwnd,
+                    None,
+                )
+                if selected:
+                    self.events.put({"type": "command", "command": str(selected)})
+            finally:
+                user32.DestroyMenu(menu)
+
+        @callback_type
+        def window_proc(hwnd: int, message: int, w_param: int, l_param: int) -> int:
+            nonlocal notify, icon
+            if message == self.WM_TRAY_CALLBACK:
+                event = l_param & 0xFFFF
+                if event == self.WM_LBUTTONDBLCLK:
+                    self.events.put({"type": "command", "command": "1"})
+                    return 0
+                if event in {self.WM_CONTEXTMENU, self.WM_RBUTTONUP}:
+                    try:
+                        show_context_menu(hwnd)
+                    except (OSError, ctypes.ArgumentError) as error:
+                        self.events.put({"type": "failed", "error": str(error)})
+                    return 0
+            if message == self.WM_TRAY_COMMAND:
+                self.events.put({"type": "command", "command": str(w_param)})
+                return 0
+            if message == self.WM_TRAY_ICON_UPDATE:
+                updated_icon = user32.LoadImageW(
+                    None,
+                    str(self.icon_path),
+                    self.IMAGE_ICON,
+                    0,
+                    0,
+                    self.LR_LOADFROMFILE | self.LR_DEFAULTSIZE,
+                )
+                if updated_icon:
+                    old_icon = icon
+                    notify.hIcon = updated_icon
+                    if shell32.Shell_NotifyIconW(self.NIM_MODIFY, ctypes.byref(notify)):
+                        icon = updated_icon
+                        user32.DestroyIcon(old_icon)
+                    else:
+                        notify.hIcon = old_icon
+                        user32.DestroyIcon(updated_icon)
+                        self.events.put({
+                            "type": "failed",
+                            "error": "Windows could not update Kim's system-tray icon.",
+                        })
+                return 0
+            if message == self.WM_CLOSE:
+                shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(notify))
+                user32.DestroyWindow(hwnd)
+                return 0
+            if message == self.WM_DESTROY:
+                user32.PostQuitMessage(0)
+                return 0
+            return user32.DefWindowProcW(hwnd, message, w_param, l_param)
+
+        class_name = f"KimControlCentreTray_{os.getpid()}"
+        instance = kernel32.GetModuleHandleW(None)
+        window_class = WindowClass()
+        window_class.lpfnWndProc = window_proc
+        window_class.hInstance = instance
+        window_class.lpszClassName = class_name
+        atom = user32.RegisterClassW(ctypes.byref(window_class))
+        if not atom:
+            raise OSError("Windows could not register the system-tray message window.")
+        hwnd = user32.CreateWindowExW(
+            0, class_name, class_name, 0, 0, 0, 0, 0, None, None, instance, None
+        )
+        if not hwnd:
+            raise OSError("Windows could not create the system-tray message window.")
+        self.window_handle = hwnd
+        icon = user32.LoadImageW(
+            None,
+            str(self.icon_path),
+            self.IMAGE_ICON,
+            0,
+            0,
+            self.LR_LOADFROMFILE | self.LR_DEFAULTSIZE,
+        )
+        if not icon:
+            user32.DestroyWindow(hwnd)
+            raise OSError("Windows could not load Kim's ICO system-tray icon.")
+        notify.hWnd = hwnd
+        notify.hIcon = icon
+        if not shell32.Shell_NotifyIconW(self.NIM_ADD, ctypes.byref(notify)):
+            user32.DestroyIcon(icon)
+            user32.DestroyWindow(hwnd)
+            raise OSError("Windows could not initialise Kim's system-tray icon.")
+        notify.uVersion = 4
+        shell32.Shell_NotifyIconW(self.NIM_SETVERSION, ctypes.byref(notify))
+        self.events.put({"type": "ready"})
+        message = Message()
+        try:
+            while True:
+                result = user32.GetMessageW(ctypes.byref(message), None, 0, 0)
+                if result <= 0:
+                    break
+                user32.TranslateMessage(ctypes.byref(message))
+                user32.DispatchMessageW(ctypes.byref(message))
+        finally:
+            shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(notify))
+            user32.DestroyIcon(icon)
+            self.window_handle = 0
+            self.thread_id = 0
+
+
 MAX_READINGS = 60
 GRAPH_SERIES = {
     "cpu": ("CPU", CYAN),
@@ -318,7 +850,10 @@ class ControlCentre(tk.Tk):
         self.settings = load_settings()
         self.status_queue: queue.Queue[dict[str, object]] = queue.Queue()
         self.operation_queue: queue.Queue[dict[str, object]] = queue.Queue()
+        self.tray_queue: queue.Queue[dict[str, str]] = queue.Queue()
+        self.resource_queue: queue.Queue[dict[str, object]] = queue.Queue()
         self.refresh_lock = threading.Lock()
+        self.resource_lock = threading.Lock()
         self.process_lock = threading.Lock()
         self.managed_processes: dict[str, subprocess.Popen[str]] = {}
         self.log_warning_services: set[str] = set()
@@ -339,11 +874,40 @@ class ControlCentre(tk.Tk):
         self.model_widgets: tuple[ttk.Label, ttk.Label] | None = None
         self.log_text: tk.Text | None = None
         self.control_buttons: list[ttk.Button] = []
+        self.resource_ram_widgets: dict[str, ttk.Label] = {}
+        self.resource_process_widgets: list[tuple[ttk.Label, ttk.Label, ttk.Label]] = []
+        self.resource_model_list: tk.Listbox | None = None
+        self.resource_status_label: ttk.Label | None = None
+        self.resource_model_var: tk.StringVar | None = None
+        self.resource_model_select: ttk.Combobox | None = None
+        self.unload_model_button: ttk.Button | None = None
+        self.resource_refresh_after_id: str | None = None
+        self.logo_label: ttk.Label | None = None
+        self.boolean_vars: dict[str, tk.BooleanVar] = {}
+        self.accent_var: tk.StringVar | None = None
+        self.resource_models: list[str] = []
+        self.unload_active = False
+        self.tray: WindowsTray | None = None
+        self.tray_ready = False
+        self.tray_failure_reported = False
+        self.startup_launch = "--startup" in sys.argv
+        self.minimise_after_tray_ready = (
+            self.startup_launch and bool(self.settings["start_minimised_to_tray"])
+        )
+        self.accent_colour = str(self.settings["accent_colour"])
+        self.accent_color = ACCENT_COLOURS[self.accent_colour]
 
-        self.title("Kim Control Centre V1.2.0")
+        self.title("Kim Control Centre V1.3.0")
         self.geometry("1200x750")
         self.minsize(780, 520)
         self.configure(background=BG)
+        self.icon_path = create_application_icon(
+            self, str(self.settings.get("profile_picture", "")).strip()
+        )
+        try:
+            self.iconbitmap(default=str(self.icon_path))
+        except tk.TclError:
+            pass
         self._configure_styles()
         self._build_shell()
         self.show_dashboard()
@@ -351,10 +915,20 @@ class ControlCentre(tk.Tk):
         self._update_clock()
         self._poll_status_queue()
         self._poll_operation_queue()
+        self._poll_tray_queue()
+        self._poll_resource_queue()
         self._animate_status()
         self.refresh_status()
         self._schedule_status_refresh()
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.protocol("WM_DELETE_WINDOW", self._on_window_close)
+        if os.name == "nt":
+            self.tray = WindowsTray(self.icon_path, self.tray_queue)
+            try:
+                self.tray.start()
+            except RuntimeError as error:
+                self.tray_queue.put({"type": "failed", "error": str(error)})
+        if self.startup_launch and bool(self.settings["auto_start_servers"]):
+            self.after(500, self.start_kim)
 
     def _configure_styles(self) -> None:
         style = ttk.Style(self)
@@ -371,13 +945,16 @@ class ControlCentre(tk.Tk):
         style.configure("CardValue.TLabel", background=CARD, foreground=TEXT, font=("Segoe UI Semibold", 15))
         style.configure(
             "Accent.TButton",
-            background=CYAN,
+            background=self.accent_color,
             foreground="#06111c",
             padding=(12, 8),
             borderwidth=0,
             font=("Segoe UI Semibold", 9),
         )
-        style.map("Accent.TButton", background=[("active", "#5bdcf3"), ("disabled", "#426477")])
+        style.map(
+            "Accent.TButton",
+            background=[("active", self.accent_color), ("disabled", "#426477")],
+        )
         style.configure(
             "Action.TButton",
             background="#1a2c43",
@@ -414,9 +991,12 @@ class ControlCentre(tk.Tk):
         sidebar.grid(row=0, column=0, sticky="ns")
         sidebar.configure(width=215)
         sidebar.grid_propagate(False)
-        ttk.Label(sidebar, text="KIM", background=SIDEBAR, foreground=CYAN,
-                  font=("Segoe UI Semibold", 23)).pack(anchor="w", pady=(0, 2))
-        ttk.Label(sidebar, text="CONTROL CENTRE  •  V1.2.0", background=SIDEBAR, foreground=MUTED,
+        self.logo_label = ttk.Label(
+            sidebar, text="KIM", background=SIDEBAR, foreground=self.accent_color,
+            font=("Segoe UI Semibold", 23),
+        )
+        self.logo_label.pack(anchor="w", pady=(0, 2))
+        ttk.Label(sidebar, text="CONTROL CENTRE  •  V1.3.0", background=SIDEBAR, foreground=MUTED,
                   font=("Segoe UI Semibold", 8)).pack(anchor="w", pady=(0, 15))
 
         self.profile_canvas = tk.Canvas(
@@ -431,10 +1011,12 @@ class ControlCentre(tk.Tk):
 
         ttk.Button(sidebar, text="⌂   Dashboard", style="Nav.TButton",
                    command=self.show_dashboard).pack(fill="x", pady=3)
-        ttk.Button(sidebar, text="⚙   Settings", style="Nav.TButton",
-                   command=self.show_settings).pack(fill="x", pady=3)
         ttk.Button(sidebar, text="▤   Logs", style="Nav.TButton",
                    command=self.show_logs).pack(fill="x", pady=3)
+        ttk.Button(sidebar, text="▣   Resources", style="Nav.TButton",
+                   command=self.show_resources).pack(fill="x", pady=3)
+        ttk.Button(sidebar, text="⚙   Settings", style="Nav.TButton",
+                   command=self.show_settings).pack(fill="x", pady=3)
         ttk.Button(sidebar, text="Exit", style="Nav.TButton",
                    command=self.destroy).pack(side="bottom", fill="x", pady=(4, 14))
         ttk.Label(sidebar, text="LOCAL AI WORKSPACE", background=SIDEBAR, foreground=MUTED,
@@ -448,7 +1030,7 @@ class ControlCentre(tk.Tk):
         header = ttk.Frame(main)
         header.grid(row=0, column=0, sticky="ew", pady=(0, 14))
         header.grid_columnconfigure(0, weight=1)
-        ttk.Label(header, text="Kim Control Centre V1.2.0", style="Header.TLabel").grid(
+        ttk.Label(header, text="Kim Control Centre V1.3.0", style="Header.TLabel").grid(
             row=0, column=0, sticky="w"
         )
         self.clock_label = ttk.Label(header, text="", style="Muted.TLabel")
@@ -484,6 +1066,10 @@ class ControlCentre(tk.Tk):
         self.content.grid_rowconfigure(0, weight=1)
 
     def _clear_page(self, name: str) -> ttk.Frame:
+        if self.current_page == "resources" and name != "resources":
+            if self.resource_refresh_after_id is not None:
+                self.after_cancel(self.resource_refresh_after_id)
+                self.resource_refresh_after_id = None
         if self.page is not None:
             self.page.destroy()
         self.current_page = name
@@ -683,6 +1269,16 @@ class ControlCentre(tk.Tk):
                 "profile_picture",
             )
         }
+        self.boolean_vars = {
+            key: tk.BooleanVar(value=bool(self.settings[key]))
+            for key in (
+                "tray_on_close",
+                "start_with_windows",
+                "start_minimised_to_tray",
+                "auto_start_servers",
+            )
+        }
+        self.accent_var = tk.StringVar(value=str(self.settings["accent_colour"]))
         entries = [
             ("Start-Kim.cmd", "start_kim_cmd", "file"),
             ("VS Code executable (Code.exe)", "vscode_exe_path", "vscode"),
@@ -713,15 +1309,42 @@ class ControlCentre(tk.Tk):
         ttk.Spinbox(
             panel, from_=1, to=60, increment=1, textvariable=self.refresh_interval_var, width=8
         ).grid(row=len(entries), column=1, sticky="w", pady=5)
+
+        options = ttk.Frame(page, style="Card.TFrame", padding=(14, 10))
+        options.grid(row=3, column=0, sticky="ew", padx=4, pady=(10, 4))
+        ttk.Label(options, text="WINDOWS STARTUP AND WINDOW BEHAVIOUR",
+                  style="CardTitle.TLabel").grid(row=0, column=0, sticky="w", pady=(0, 5))
+        checkboxes = (
+            ("tray_on_close", "Minimise to the system tray when closing"),
+            ("start_with_windows", "Start Control Centre when Windows starts"),
+            ("start_minimised_to_tray", "Start minimised to tray (Windows startup only)"),
+            ("auto_start_servers", "Automatically start Kim's servers (Windows startup only)"),
+        )
+        for row, (key, label) in enumerate(checkboxes, start=1):
+            ttk.Checkbutton(
+                options, text=label, variable=self.boolean_vars[key]
+            ).grid(row=row, column=0, sticky="w", pady=2)
+        ttk.Label(options, text="Accent colour", style="CardTitle.TLabel").grid(
+            row=5, column=0, sticky="w", pady=(8, 3)
+        )
+        ttk.Combobox(
+            options,
+            textvariable=self.accent_var,
+            values=tuple(ACCENT_COLOURS),
+            state="readonly",
+            width=16,
+        ).grid(row=6, column=0, sticky="w")
+        options.grid_columnconfigure(0, weight=1)
         ttk.Label(
             page,
             text="Application launch paths must point to a .exe, .cmd, .bat, .py or .lnk file. "
-                 "Leave a launcher path empty to keep its button disabled.",
+                 "Leave a launcher path empty to keep its button disabled. Startup shortcuts "
+                 "are created only after you confirm the prompt.",
             style="Muted.TLabel",
             wraplength=760,
-        ).grid(row=3, column=0, sticky="w", pady=(10, 0))
+        ).grid(row=4, column=0, sticky="w", pady=(10, 0))
         ttk.Button(page, text="Save Settings", style="Accent.TButton",
-                   command=self._save_settings).grid(row=4, column=0, sticky="w", pady=13)
+                   command=self._save_settings).grid(row=5, column=0, sticky="w", pady=13)
 
     def show_logs(self) -> None:
         page = self._clear_page("logs")
@@ -764,6 +1387,325 @@ class ControlCentre(tk.Tk):
         horizontal.grid(row=1, column=0, sticky="ew")
         self.log_text.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
         self._refresh_log_display()
+
+    def show_resources(self) -> None:
+        page = self._clear_page("resources")
+        page.grid_rowconfigure(3, weight=1)
+        ttk.Label(page, text="Resources", style="Title.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        self.resource_status_label = ttk.Label(
+            page, text="Updating resource information…", style="Muted.TLabel"
+        )
+        self.resource_status_label.grid(row=1, column=0, sticky="w", pady=(2, 10))
+
+        memory_panel = ttk.Frame(page, style="Card.TFrame", padding=(12, 9))
+        memory_panel.grid(row=2, column=0, sticky="ew", padx=4, pady=4)
+        for column in range(3):
+            memory_panel.grid_columnconfigure(column, weight=1)
+        self.resource_ram_widgets = {}
+        for column, (key, label) in enumerate((
+            ("total", "TOTAL INSTALLED RAM"),
+            ("available", "AVAILABLE RAM"),
+            ("used", "USED RAM"),
+        )):
+            card = ttk.Frame(memory_panel, style="Card.TFrame")
+            card.grid(row=0, column=column, sticky="ew", padx=5)
+            ttk.Label(card, text=label, style="CardTitle.TLabel").pack(anchor="w")
+            value = ttk.Label(card, text="--", style="CardValue.TLabel")
+            value.pack(anchor="w", pady=(3, 0))
+            self.resource_ram_widgets[key] = value
+
+        panels = ttk.Frame(page)
+        panels.grid(row=3, column=0, sticky="nsew", pady=(6, 0))
+        panels.grid_columnconfigure(0, weight=3)
+        panels.grid_columnconfigure(1, weight=2)
+        panels.grid_rowconfigure(0, weight=1)
+        process_panel = ttk.Frame(panels, style="Card.TFrame", padding=(10, 8))
+        process_panel.grid(row=0, column=0, sticky="nsew", padx=4, pady=3)
+        ttk.Label(process_panel, text="TOP 10 PROCESSES BY MEMORY", style="CardTitle.TLabel").grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 5)
+        )
+        for column, heading in enumerate(("Application", "PID", "Memory")):
+            ttk.Label(process_panel, text=heading, style="CardTitle.TLabel").grid(
+                row=1, column=column, sticky="w", padx=3
+            )
+        process_panel.grid_columnconfigure(0, weight=1)
+        self.resource_process_widgets = []
+        for row in range(10):
+            name = ttk.Label(process_panel, text="--", style="TLabel")
+            pid = ttk.Label(process_panel, text="--", style="Muted.TLabel")
+            memory = ttk.Label(process_panel, text="--", style="Muted.TLabel")
+            name.grid(row=row + 2, column=0, sticky="w", padx=3, pady=2)
+            pid.grid(row=row + 2, column=1, sticky="e", padx=5, pady=2)
+            memory.grid(row=row + 2, column=2, sticky="e", padx=5, pady=2)
+            self.resource_process_widgets.append((name, pid, memory))
+
+        right_panel = ttk.Frame(panels)
+        right_panel.grid(row=0, column=1, sticky="nsew")
+        gpu_panel = ttk.Frame(right_panel, style="Card.TFrame", padding=(10, 8))
+        gpu_panel.pack(fill="x", padx=4, pady=3)
+        ttk.Label(gpu_panel, text="GPU MEMORY", style="CardTitle.TLabel").pack(anchor="w")
+        self.resource_gpu_label = ttk.Label(gpu_panel, text="--", style="CardValue.TLabel")
+        self.resource_gpu_label.pack(anchor="w", pady=(3, 0))
+
+        model_panel = ttk.Frame(right_panel, style="Card.TFrame", padding=(10, 8))
+        model_panel.pack(fill="both", expand=True, padx=4, pady=3)
+        ttk.Label(model_panel, text="ACTIVE OLLAMA MODELS", style="CardTitle.TLabel").pack(
+            anchor="w", pady=(0, 5)
+        )
+        model_list_frame = ttk.Frame(model_panel)
+        model_list_frame.pack(fill="both", expand=True)
+        self.resource_model_list = tk.Listbox(
+            model_list_frame,
+            height=8,
+            background="#0e1929",
+            foreground=TEXT,
+            selectbackground=self.accent_color,
+            selectforeground="#06111c",
+            relief="flat",
+            highlightthickness=0,
+            font=("Segoe UI", 9),
+        )
+        self.resource_model_list.pack(side="left", fill="both", expand=True)
+        model_scrollbar = ttk.Scrollbar(
+            model_list_frame, orient="vertical", command=self.resource_model_list.yview
+        )
+        model_scrollbar.pack(side="right", fill="y")
+        self.resource_model_list.configure(yscrollcommand=model_scrollbar.set)
+        self.resource_model_list.bind("<<ListboxSelect>>", self._select_resource_model_list)
+        self.resource_model_var = tk.StringVar()
+        self.resource_model_select = ttk.Combobox(
+            model_panel, textvariable=self.resource_model_var, state="readonly"
+        )
+        self.resource_model_select.pack(fill="x", pady=(6, 4))
+        self.resource_model_select.bind(
+            "<<ComboboxSelected>>", self._select_resource_model
+        )
+        self.unload_model_button = ttk.Button(
+            model_panel,
+            text="Unload Selected Model",
+            style="Action.TButton",
+            command=self._unload_selected_model,
+            state="disabled",
+        )
+        self.unload_model_button.pack(anchor="w")
+        if self.resource_refresh_after_id is None:
+            self._schedule_resource_refresh()
+
+    def _schedule_resource_refresh(self) -> None:
+        if self.current_page != "resources":
+            self.resource_refresh_after_id = None
+            return
+        self._refresh_resources()
+        self.resource_refresh_after_id = self.after(5000, self._schedule_resource_refresh)
+
+    def _refresh_resources(self) -> None:
+        if not self.resource_lock.acquire(blocking=False):
+            return
+
+        def worker() -> None:
+            try:
+                self.resource_queue.put(self._collect_resources())
+            except Exception as error:
+                self.resource_queue.put({"error": self._short_error(error)})
+            finally:
+                self.resource_lock.release()
+
+        try:
+            threading.Thread(target=worker, daemon=True, name="Kim-Resource-Monitor").start()
+        except RuntimeError as error:
+            self.resource_lock.release()
+            if self.resource_status_label is not None:
+                self.resource_status_label.configure(text=f"Could not start resource monitor: {error}")
+
+    def _collect_resources(self) -> dict[str, object]:
+        errors: dict[str, str] = {}
+        data: dict[str, object] = {"errors": errors}
+        try:
+            total, available, used = get_ram_availability()
+            data["ram"] = (total, available, used)
+        except OSError as error:
+            errors["ram"] = self._short_error(error)
+        try:
+            data["processes"] = get_top_process_memory(10)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            errors["processes"] = self._short_error(error)
+        try:
+            _, _, used_mb, total_mb = get_gpu_metrics()
+            data["gpu"] = (used_mb, total_mb)
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+            errors["gpu"] = self._short_error(error)
+        try:
+            api = str(self.settings["ollama_api"]).rstrip("/")
+            payload = get_json(f"{api}/api/ps")
+            models = payload.get("models", [])
+            if not isinstance(models, list):
+                raise ValueError("Ollama returned an unexpected model list.")
+            data["models"] = [
+                model for model in models if isinstance(model, dict)
+            ]
+        except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as error:
+            errors["models"] = self._short_error(error)
+        return data
+
+    def _poll_resource_queue(self) -> None:
+        try:
+            while True:
+                data = self.resource_queue.get_nowait()
+                if self.current_page != "resources":
+                    continue
+                if "error" in data:
+                    if self.resource_status_label is not None:
+                        self.resource_status_label.configure(text=f"Resource monitor error: {data['error']}")
+                    continue
+                errors = data.get("errors", {})
+                if isinstance(data.get("ram"), tuple):
+                    total, available, used = data["ram"]
+                    self.resource_ram_widgets["total"].configure(text=f"{total:.1f} GB")
+                    self.resource_ram_widgets["available"].configure(text=f"{available:.1f} GB")
+                    self.resource_ram_widgets["used"].configure(text=f"{used:.1f} GB")
+                elif isinstance(errors, dict) and "ram" in errors:
+                    self.resource_ram_widgets["total"].configure(text="Unavailable")
+                    self.resource_ram_widgets["available"].configure(text=str(errors["ram"]))
+                    self.resource_ram_widgets["used"].configure(text="Unavailable")
+
+                processes = data.get("processes", [])
+                for index, widgets in enumerate(self.resource_process_widgets):
+                    if index < len(processes):
+                        name, pid, memory = processes[index]
+                        widgets[0].configure(text=name)
+                        widgets[1].configure(text=str(pid))
+                        widgets[2].configure(text=f"{memory:.1f} MiB")
+                    else:
+                        for widget in widgets:
+                            widget.configure(text="--")
+                if isinstance(data.get("gpu"), tuple):
+                    used_mb, total_mb = data["gpu"]
+                    self.resource_gpu_label.configure(
+                        text=f"{used_mb:.0f} / {total_mb:.0f} MiB"
+                    )
+                elif isinstance(errors, dict) and "gpu" in errors:
+                    self.resource_gpu_label.configure(text=f"Unavailable · {errors['gpu']}")
+
+                models = data.get("models", [])
+                selected_model = (
+                    self.resource_model_var.get()
+                    if self.resource_model_var is not None
+                    else ""
+                )
+                self.resource_models = [
+                    str(model.get("name") or model.get("model") or "Unknown")
+                    for model in models
+                ]
+                if self.resource_model_list is not None:
+                    self.resource_model_list.delete(0, "end")
+                for model in models:
+                    name = str(model.get("name") or model.get("model") or "Unknown")
+                    memory = model.get("size")
+                    vram = model.get("size_vram")
+                    context = model.get("context_length")
+                    parts = [name]
+                    if isinstance(memory, (int, float)):
+                        parts.append(f"{memory / (1024**3):.2f} GiB")
+                    if isinstance(vram, (int, float)):
+                        parts.append(f"VRAM {vram / (1024**3):.2f} GiB")
+                    if isinstance(context, int):
+                        parts.append(f"{context:,} tokens")
+                    if self.resource_model_list is not None:
+                        self.resource_model_list.insert("end", " · ".join(parts))
+                if not models and self.resource_model_list is not None:
+                    self.resource_model_list.insert("end", "Idle — no models loaded")
+                if self.resource_model_select is not None:
+                    self.resource_model_select.configure(values=self.resource_models)
+                if self.resource_model_var is not None:
+                    self.resource_model_var.set(
+                        selected_model if selected_model in self.resource_models
+                        else self.resource_models[0] if self.resource_models else ""
+                    )
+                    self._select_resource_model()
+                if self.unload_model_button is not None:
+                    self.unload_model_button.configure(
+                        state="normal" if self.resource_models and not self.unload_active
+                        else "disabled"
+                    )
+                if self.resource_status_label is not None:
+                    error_text = "; ".join(
+                        f"{name}: {detail}" for name, detail in errors.items()
+                    ) if isinstance(errors, dict) else ""
+                    self.resource_status_label.configure(
+                        text=f"Updated {datetime.now().strftime('%H:%M:%S')}"
+                        + (f" · {error_text}" if error_text else "")
+                    )
+        except queue.Empty:
+            pass
+        self.after(150, self._poll_resource_queue)
+
+    def _select_resource_model(self, _event: tk.Event | None = None) -> None:
+        selected = self.resource_model_var.get() if self.resource_model_var is not None else ""
+        if selected and self.resource_model_list is not None:
+            try:
+                index = self.resource_models.index(selected)
+                self.resource_model_list.selection_clear(0, "end")
+                self.resource_model_list.selection_set(index)
+                self.resource_model_list.see(index)
+            except ValueError:
+                return
+
+    def _select_resource_model_list(self, _event: tk.Event | None = None) -> None:
+        if self.resource_model_list is None or self.resource_model_var is None:
+            return
+        selected = self.resource_model_list.curselection()
+        if selected and selected[0] < len(self.resource_models):
+            self.resource_model_var.set(self.resource_models[selected[0]])
+
+    def _unload_selected_model(self) -> None:
+        model = self.resource_model_var.get().strip() if self.resource_model_var is not None else ""
+        if not model or self.unload_active:
+            return
+        if not messagebox.askyesno(
+            "Unload Ollama model?",
+            f"Unload {model} from memory without stopping Ollama?\n\n"
+            "This may interrupt active chats or VS Code requests using this model.",
+        ):
+            return
+        self.unload_active = True
+        if self.unload_model_button is not None:
+            self.unload_model_button.configure(state="disabled")
+        try:
+            threading.Thread(
+                target=self._unload_model_worker,
+                args=(model,),
+                daemon=True,
+                name="Kim-Unload-Model",
+            ).start()
+        except RuntimeError as error:
+            self.unload_active = False
+            if self.unload_model_button is not None:
+                self.unload_model_button.configure(state="normal")
+            messagebox.showerror("Could not unload model", str(error))
+
+    def _unload_model_worker(self, model: str) -> None:
+        try:
+            api = str(self.settings["ollama_api"]).rstrip("/")
+            _require_local_url(api)
+            body = json.dumps({
+                "model": model,
+                "prompt": "",
+                "keep_alive": 0,
+                "stream": False,
+            }).encode("utf-8")
+            request = urllib.request.Request(
+                f"{api}/api/generate",
+                data=body,
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=30) as response:
+                response.read()
+            self.operation_queue.put({"type": "model_unloaded", "model": model})
+        except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as error:
+            self.operation_queue.put({"type": "model_unload_error", "error": str(error)})
 
     def _refresh_log_display(self) -> None:
         if self.log_text is None or not self.log_text.winfo_exists():
@@ -841,22 +1783,143 @@ class ControlCentre(tk.Tk):
         for key, variable in self.setting_vars.items():
             updated[key] = variable.get().strip()
         updated["refresh_interval"] = interval
+        updated["accent_colour"] = self.accent_var.get()
+        for key, variable in self.boolean_vars.items():
+            updated[key] = variable.get()
+
+        old_startup = bool(self.settings.get("start_with_windows", False))
+        new_startup = bool(updated["start_with_windows"])
+        startup_action = ""
+        if new_startup:
+            try:
+                shortcut = startup_shortcut_path()
+                exists = shortcut.exists()
+                if exists and not startup_shortcut_is_ours(shortcut):
+                    raise FileExistsError(
+                        f"A different shortcut already exists at:\n{shortcut}"
+                    )
+                needs_approval = not old_startup or not exists
+                if needs_approval and not messagebox.askyesno(
+                    "Approve Windows startup shortcut?",
+                    "Create a shortcut in your current user's Windows Startup folder?\n\n"
+                    "This does not require administrator privileges.",
+                ):
+                    updated["start_with_windows"] = False
+                    self.boolean_vars["start_with_windows"].set(False)
+                    new_startup = False
+                else:
+                    startup_action = "create"
+            except (OSError, FileNotFoundError, subprocess.SubprocessError) as error:
+                updated["start_with_windows"] = old_startup
+                self.boolean_vars["start_with_windows"].set(old_startup)
+                new_startup = old_startup
+                messagebox.showerror("Could not configure Windows startup", str(error))
+
+        if old_startup and not new_startup:
+            try:
+                shortcut = startup_shortcut_path()
+                if shortcut.exists():
+                    if not startup_shortcut_is_ours(shortcut):
+                        messagebox.showerror(
+                            "Startup shortcut not changed",
+                            f"The shortcut is not owned by Kim Control Centre and was left untouched:\n{shortcut}",
+                        )
+                        updated["start_with_windows"] = True
+                        self.boolean_vars["start_with_windows"].set(True)
+                    elif messagebox.askyesno(
+                        "Remove startup shortcut?",
+                        "Remove the Kim Control Centre shortcut from your current user's Startup folder?",
+                    ):
+                        startup_action = "remove"
+                    else:
+                        updated["start_with_windows"] = True
+                        self.boolean_vars["start_with_windows"].set(True)
+            except (OSError, subprocess.SubprocessError) as error:
+                updated["start_with_windows"] = True
+                self.boolean_vars["start_with_windows"].set(True)
+                messagebox.showerror("Could not update Windows startup", str(error))
+
         try:
             save_settings(updated)
         except RuntimeError as error:
             messagebox.showerror("Settings not saved", str(error))
             return
         self.settings = updated
+
+        if startup_action == "create":
+            try:
+                create_startup_shortcut(updated, self.icon_path)
+            except (OSError, FileNotFoundError, subprocess.SubprocessError) as error:
+                self.settings["start_with_windows"] = old_startup
+                self.boolean_vars["start_with_windows"].set(old_startup)
+                try:
+                    save_settings(self.settings)
+                except RuntimeError as save_error:
+                    messagebox.showerror(
+                        "Startup shortcut and settings failed",
+                        f"{error}\n\nCould not restore the previous setting: {save_error}",
+                    )
+                else:
+                    messagebox.showerror("Could not configure Windows startup", str(error))
+        elif startup_action == "remove":
+            try:
+                shortcut.unlink()
+            except OSError as error:
+                self.settings["start_with_windows"] = True
+                self.boolean_vars["start_with_windows"].set(True)
+                try:
+                    save_settings(self.settings)
+                except RuntimeError as save_error:
+                    messagebox.showerror(
+                        "Startup shortcut and settings failed",
+                        f"{error}\n\nCould not restore the previous setting: {save_error}",
+                    )
+                else:
+                    messagebox.showerror("Could not remove startup shortcut", str(error))
+
+        self._apply_accent_colour(str(updated["accent_colour"]))
+        self._refresh_application_icon()
         self._load_profile_image()
         messagebox.showinfo("Settings saved", "Your settings have been saved locally.")
+
+    def _apply_accent_colour(self, colour_name: str) -> None:
+        if colour_name not in ACCENT_COLOURS:
+            raise ValueError(f"Unknown accent colour: {colour_name}")
+        self.accent_colour = colour_name
+        self.accent_color = ACCENT_COLOURS[colour_name]
+        style = ttk.Style(self)
+        style.configure("Accent.TButton", background=self.accent_color)
+        style.map(
+            "Accent.TButton",
+            background=[("active", self.accent_color), ("disabled", "#426477")],
+        )
+        style.configure("Performance.Horizontal.TProgressbar", background=self.accent_color)
+        if self.logo_label is not None:
+            self.logo_label.configure(foreground=self.accent_color)
+        if self.resource_model_list is not None and self.resource_model_list.winfo_exists():
+            self.resource_model_list.configure(selectbackground=self.accent_color)
+
+    def _refresh_application_icon(self) -> None:
+        try:
+            self.icon_path = create_application_icon(
+                self, str(self.settings.get("profile_picture", "")).strip()
+            )
+            self.iconbitmap(default=str(self.icon_path))
+            if self.tray is not None and self.tray_ready:
+                self.tray.update_icon(self.icon_path)
+        except (OSError, tk.TclError, ValueError) as error:
+            messagebox.showwarning(
+                "Application icon not updated",
+                f"The dashboard will keep its previous icon:\n{error}",
+            )
 
     def _load_profile_image(self) -> None:
         self.profile_canvas.delete("all")
         self.profile_canvas.create_oval(
-            10, 10, 90, 90, fill="#1a2c43", outline=CYAN, width=2
+            10, 10, 90, 90, fill="#1a2c43", outline=self.accent_color, width=2
         )
         self.profile_canvas.create_text(
-            50, 50, text="K", fill=CYAN, font=("Segoe UI Semibold", 32)
+            50, 50, text="K", fill=self.accent_color, font=("Segoe UI Semibold", 32)
         )
         self.profile_photo = None
         picture_path = str(self.settings.get("profile_picture", "")).strip()
@@ -1082,6 +2145,23 @@ class ControlCentre(tk.Tk):
                     if self.current_page == "dashboard":
                         self._render_dashboard()
                     messagebox.showerror("Kim service operation failed", str(event["message"]))
+                elif event_type == "model_unloaded":
+                    self.unload_active = False
+                    if self.unload_model_button is not None and self.unload_model_button.winfo_exists():
+                        self.unload_model_button.configure(
+                            state="normal" if self.resource_models else "disabled"
+                        )
+                    messagebox.showinfo(
+                        "Model unloaded",
+                        f"{event['model']} was unloaded from Ollama memory.",
+                    )
+                    if self.current_page == "resources":
+                        self._refresh_resources()
+                elif event_type == "model_unload_error":
+                    self.unload_active = False
+                    if self.unload_model_button is not None and self.unload_model_button.winfo_exists():
+                        self.unload_model_button.configure(state="normal")
+                    messagebox.showerror("Could not unload model", str(event["error"]))
                 elif event_type == "info":
                     messagebox.showinfo("Kim service status", str(event["message"]))
                 elif event_type == "warning":
@@ -1091,6 +2171,78 @@ class ControlCentre(tk.Tk):
         except queue.Empty:
             pass
         self.after(100, self._poll_operation_queue)
+
+    def _poll_tray_queue(self) -> None:
+        try:
+            while True:
+                event = self.tray_queue.get_nowait()
+                if event["type"] == "ready":
+                    self.tray_ready = True
+                    if self.minimise_after_tray_ready:
+                        self.withdraw()
+                elif event["type"] == "failed":
+                    self.tray_ready = False
+                    self.minimise_after_tray_ready = False
+                    if not self.winfo_viewable():
+                        self.deiconify()
+                        self.lift()
+                    if not self.tray_failure_reported:
+                        self.tray_failure_reported = True
+                        messagebox.showerror(
+                            "System tray unavailable",
+                            f"Kim Control Centre could not initialise its tray icon:\n\n"
+                            f"{event.get('error', 'Unknown tray error')}\n\n"
+                            "The dashboard will remain visible when minimising to tray is requested.",
+                        )
+                elif event["type"] == "command":
+                    self._handle_tray_command(event.get("command", ""))
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_tray_queue)
+
+    def _handle_tray_command(self, command: str) -> None:
+        if command == "1":
+            self._show_control_centre()
+        elif command == "2":
+            self.open_chat()
+        elif command == "3":
+            self.start_kim()
+        elif command == "4":
+            self.stop_kim()
+        elif command == "5":
+            self.restart_kim()
+        elif command == "6":
+            self.show_settings()
+            self._show_control_centre(show_dashboard=False)
+        elif command == "7":
+            self.destroy()
+
+    def _show_control_centre(self, show_dashboard: bool = True) -> None:
+        if show_dashboard:
+            self.show_dashboard()
+        self.deiconify()
+        self.state("normal")
+        self.lift()
+        self.focus_force()
+
+    def _on_window_close(self) -> None:
+        if not bool(self.settings.get("tray_on_close", False)):
+            self.destroy()
+            return
+        if self.tray_ready:
+            self.withdraw()
+            return
+        messagebox.showwarning(
+            "System tray unavailable",
+            "The dashboard cannot be minimised because the system tray icon is not ready. "
+            "It will remain visible; use Exit to close Control Centre.",
+        )
+
+    def destroy(self) -> None:
+        tray = getattr(self, "tray", None)
+        if tray is not None:
+            tray.stop()
+        super().destroy()
 
     def _animate_status(self) -> None:
         if any(state in SERVICE_STATES for state in self.service_states.values()):

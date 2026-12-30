@@ -10,6 +10,11 @@
   "ace_step_path": "",
   "not_a_band_radio_path": "",
   "project_directory": "E:\\AI stuff\\Projects\\Kim-Control-Centre",
-  "profile_picture": "C:/Users/shot8/Downloads/81d44d4a-4c53-4b62-84b4-c7f41c4d9d65.png",
-  "refresh_interval": 5
+  "profile_picture": "E:/AI stuff/Kim/81d44d4a-4c53-4b62-84b4-c7f41c4d9d65.png",
+  "refresh_interval": 5,
+  "tray_on_close": true,
+  "start_with_windows": true,
+  "start_minimised_to_tray": true,
+  "auto_start_servers": true,
+  "accent_colour": "Blue"
 }
