@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 
 APP_DIR = Path(__file__).resolve().parent
 SETTINGS_FILE = APP_DIR / "settings.json"
-APP_VERSION = "V1.7.0"
+APP_VERSION = "V1.8.0"
 CHAT_HOST_EXECUTABLE = APP_DIR / "webview2_host" / "bin" / "Release" / "KimChatHost.exe"
 LEGACY_STARTUP_SHORTCUT = "Kim Control Centre V1.3.0.lnk"
 DEFAULT_SETTINGS = {
