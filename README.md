@@ -93,9 +93,9 @@ interface stays responsive. Startup may take up to 180 seconds. When the
 configured executables are present, the dashboard launches them directly
 without a command window and binds both services to localhost:
 
-- Ollama: `ollama.exe serve`, with `OLLAMA_MODELS=E:\AI stuff\Models`
+- Ollama: `ollama.exe serve`, with `OLLAMA_MODELS=<AI directory>\Models`
 - Open WebUI: `open-webui.exe serve --host 127.0.0.1 --port 8080`, with
-  `DATA_DIR=E:\AI stuff\OpenWebUI\Data`
+  `DATA_DIR=<Open WebUI directory>\Data`
 - Both receive `OLLAMA_BASE_URL=http://127.0.0.1:11434`
 
 The configured `Start-Kim.cmd` remains a hidden fallback when both services
@@ -145,3 +145,7 @@ the configured startup behaviour; new shortcuts use the V1.4.0 name.
 
 **Open GitHub Repository** intentionally opens this project's GitHub page in
 your browser.
+
+## Local settings
+
+Keep your existing settings.json backed up outside Git before updating an older checkout. Local settings are now ignored. Configure your own folders in Settings. Set KIM_ACE_ROOT to the ACE-Step installation folder before starting the app.

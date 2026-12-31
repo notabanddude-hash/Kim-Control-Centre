@@ -57,7 +57,7 @@ class UpgradeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             settings_path = Path(directory) / "settings.json"
             personal = {
-                "profile_picture": r"C:\Users\David\kim.png",
+                "profile_picture": r"C:\Example\kim.png",
                 "ollama_api": "http://127.0.0.1:11434",
             }
             settings_path.write_text(json.dumps(personal), encoding="utf-8")

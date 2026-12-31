@@ -34,13 +34,13 @@ APP_VERSION = "V1.9.0"
 CHAT_HOST_EXECUTABLE = APP_DIR / "webview2_host" / "bin" / "Release" / "KimChatHost.exe"
 LEGACY_STARTUP_SHORTCUT = "Kim Control Centre V1.3.0.lnk"
 DEFAULT_SETTINGS = {
-    "ai_directory": r"E:\AI stuff",
-    "projects_directory": r"E:\AI stuff\Projects",
-    "ollama_directory": r"E:\AI stuff\Ollama",
-    "open_webui_directory": r"E:\AI stuff\OpenWebUI",
+    "ai_directory": str(Path.home() / "AI"),
+    "projects_directory": str(Path.home() / "AI" / "Projects"),
+    "ollama_directory": str(Path.home() / "AI" / "Ollama"),
+    "open_webui_directory": str(Path.home() / "AI" / "OpenWebUI"),
     "ollama_api": "http://127.0.0.1:11434",
     "kim_chat_url": "http://127.0.0.1:8080",
-    "start_kim_cmd": r"E:\AI stuff\Start-Kim.cmd",
+    "start_kim_cmd": str(Path.home() / "AI" / "Start-Kim.cmd"),
     "vscode_exe_path": "",
     "ace_step_path": "",
     "not_a_band_radio_path": "",
@@ -854,7 +854,7 @@ GRAPH_SERIES = {
 import http.client
 import socket
 
-ACE_ROOT = Path(r"E:\Music ai\ACE-Step-1.5")
+ACE_ROOT = Path(os.getenv("KIM_ACE_ROOT", Path.home() / "Music" / "ACE-Step-1.5"))
 STUDIO_ROOT = ACE_ROOT / "Kim-Music-Studio"
 STUDIO_URL = "http://127.0.0.1:8765"
 
@@ -3435,7 +3435,7 @@ class ControlCentre(tk.Tk):
         _require_local_url(ollama_api)
         ollama_parsed = urlsplit(ollama_api)
         ollama_port = ollama_parsed.port or 11434
-        env["OLLAMA_MODELS"] = r"E:\AI stuff\Models"
+        env["OLLAMA_MODELS"] = str(Path(str(self.settings["ai_directory"])) / "Models")
         env["OLLAMA_BASE_URL"] = ollama_api
         env["OLLAMA_HOST"] = f"127.0.0.1:{ollama_port}"
         if service == "ollama":
@@ -3475,7 +3475,7 @@ class ControlCentre(tk.Tk):
                 f"Server executables were not found and the fallback command is missing:\n{path}"
             )
         env = os.environ.copy()
-        env["OLLAMA_MODELS"] = r"E:\AI stuff\Models"
+        env["OLLAMA_MODELS"] = str(Path(str(self.settings["ai_directory"])) / "Models")
         env["DATA_DIR"] = os.path.join(
             str(self.settings["open_webui_directory"]), "Data"
         )

@@ -8,3 +8,12 @@ logs/
 webview2_host/.packages/
 webview2_host/bin/
 webview2_host/obj/
+
+# Local profile, state and private release copies
+/settings.json
+/roadmap.json
+/local_paths.json
+/release-*/
+*.sqlite3*
+*.local.json
+.env
